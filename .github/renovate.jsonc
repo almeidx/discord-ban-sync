@@ -4,8 +4,9 @@
 	"commitMessagePrefix": "deps:",
 	"extends": ["config:recommended"],
 	"lockFileMaintenance": {
+		"automerge": true,
 		"enabled": true,
-		"schedule": ["* 0-8 * * 6"],
+		"schedule": ["* 0-8 * * 5"],
 	},
 	"minimumReleaseAge": "1 day",
 	"packageRules": [
@@ -15,10 +16,10 @@
 			"minimumReleaseAge": "0 days",
 		},
 		{
+			"automerge": true,
 			"groupName": "patch/minor dependencies",
 			"groupSlug": "all-non-major",
 			"matchUpdateTypes": ["patch", "minor"],
-			"schedule": ["* 0-8 * * 6"],
 		},
 		{
 			"enabled": true,
@@ -38,10 +39,14 @@
 			"enabled": false,
 			"matchDepTypes": ["engines"],
 		},
+		{
+			"matchUpdateTypes": ["lockFileMaintenance"],
+			"minimumReleaseAge": null,
+		},
 	],
 	"postUpdateOptions": ["pnpmDedupe"],
 	"prHourlyLimit": 0,
 	"rangeStrategy": "bump",
-	"schedule": ["* 0-8 * * 6"],
+	"schedule": ["* 0-8 * * 5"],
 	"timezone": "Europe/Lisbon",
 }
