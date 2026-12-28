@@ -11,8 +11,12 @@ import {
 import { GUILD_IDS } from "./config.ts";
 import { error, info, warn } from "./logger.ts";
 
+const FAILURE_MESSAGE = "Something went wrong while running this command.";
+
 export interface Command {
 	data: RESTPostAPIChatInputApplicationCommandsJSONBody;
+	/** Defers the interaction ephemerally before `execute`, which must then answer with `editReply`, not `reply`. */
+	deferred?: true;
 	execute(api: API, interaction: APIChatInputApplicationCommandGuildInteraction): Promise<void>;
 }
 
@@ -47,23 +51,42 @@ export function registerCommands(client: Client, commandList: readonly Command[]
 
 		try {
 			const command = commands.get(name);
-			if (command) {
-				await command.execute(api, interaction);
-			} else {
+			if (!command) {
 				warn(`Received unknown command: ${name}`);
 				await api.interactions.reply(interaction.id, interaction.token, {
 					content: "Unknown command.",
 					flags: MessageFlags.Ephemeral,
 				});
+			} else if (command.deferred) {
+				await api.interactions.defer(interaction.id, interaction.token, { flags: MessageFlags.Ephemeral });
+				await executeDeferred(command, api, interaction);
+			} else {
+				await command.execute(api, interaction);
 			}
 		} catch (error_) {
 			error(`Failed to handle /${name} command`, error_);
 			await api.interactions
 				.reply(interaction.id, interaction.token, {
-					content: "Something went wrong while running this command.",
+					content: FAILURE_MESSAGE,
 					flags: MessageFlags.Ephemeral,
 				})
 				.catch(() => null);
 		}
 	});
+}
+
+/** Handles its own failures: `interaction` is already deferred, so the caller's `reply` would be rejected. */
+async function executeDeferred(
+	command: Command,
+	api: API,
+	interaction: APIChatInputApplicationCommandGuildInteraction,
+): Promise<void> {
+	try {
+		await command.execute(api, interaction);
+	} catch (error_) {
+		error(`Failed to handle /${command.data.name} command`, error_);
+		await api.interactions
+			.editReply(interaction.application_id, interaction.token, { content: FAILURE_MESSAGE })
+			.catch(() => null);
+	}
 }
