@@ -7,10 +7,24 @@ export type BanAction = "ban" | "unban";
 // (e.g. banning an already-banned user emits no event).
 const ECHO_TTL_MS = 120_000;
 
+/** The API call has not settled. Matches already, since the echo may arrive before the response, and never expires. */
+interface InFlight {
+	status: "in-flight";
+}
+
+/** The API call succeeded. From `expiresAt` on, the echo is no longer expected and the expectation never matches. */
+interface AwaitingEcho {
+	status: "awaiting-echo";
+	readonly expiresAt: number;
+}
+
+/**
+ * Removed from {@link expectations} when its echo arrives, its call fails or an opposite event supersedes it.
+ * An expired one stays listed until such an event or the next {@link performOwnAction}.
+ */
 interface Expectation {
 	action: BanAction;
-	/** `Infinity` while the API call is in flight: its echo may arrive before the response. */
-	expiresAt: number;
+	state: AwaitingEcho | InFlight;
 }
 
 const expectations = new Map<string, Expectation[]>();
@@ -29,7 +43,7 @@ export async function performOwnAction(
 
 	const pending = new Map<Snowflake, Expectation>();
 	for (const userId of userIds) {
-		const expectation: Expectation = { action, expiresAt: Infinity };
+		const expectation: Expectation = { action, state: { status: "in-flight" } };
 		pending.set(userId, expectation);
 		listFor(guildId, userId).push(expectation);
 	}
@@ -38,11 +52,12 @@ export async function performOwnAction(
 	try {
 		succeeded = await call();
 	} finally {
-		const expiresAt = Date.now() + ECHO_TTL_MS;
+		const awaitingEcho: AwaitingEcho = { status: "awaiting-echo", expiresAt: Date.now() + ECHO_TTL_MS };
 		for (const userId of succeeded) {
 			const expectation = pending.get(userId);
 			if (expectation) {
-				expectation.expiresAt = expiresAt;
+				// No effect if the echo already arrived: the expectation is no longer listed.
+				expectation.state = awaitingEcho;
 				pending.delete(userId);
 			}
 		}
@@ -62,17 +77,21 @@ export async function performOwnAction(
 export function consumeOwnAction(guildId: Snowflake, userId: Snowflake, action: BanAction): boolean {
 	const list = expectations.get(keyOf(guildId, userId)) ?? [];
 	const now = Date.now();
-	const matchIndex = list.findIndex((expectation) => expectation.action === action && expectation.expiresAt > now);
+	const matchIndex = list.findIndex((expectation) => expectation.action === action && isLive(expectation, now));
 	const supersededEnd = matchIndex === -1 ? list.length : matchIndex;
 
-	remove(guildId, userId, (expectation) => {
-		const index = list.indexOf(expectation);
-		return (
+	remove(
+		guildId,
+		userId,
+		(expectation, index) =>
 			index === matchIndex ||
-			(index < supersededEnd && expectation.action !== action && expectation.expiresAt !== Infinity)
-		);
-	});
+			(index < supersededEnd && expectation.action !== action && expectation.state.status === "awaiting-echo"),
+	);
 	return matchIndex !== -1;
+}
+
+function isLive({ state }: Expectation, now: number): boolean {
+	return state.status === "in-flight" || state.expiresAt > now;
 }
 
 function listFor(guildId: Snowflake, userId: Snowflake): Expectation[] {
@@ -86,9 +105,13 @@ function listFor(guildId: Snowflake, userId: Snowflake): Expectation[] {
 	return list;
 }
 
-function remove(guildId: Snowflake, userId: Snowflake, predicate: (expectation: Expectation) => boolean) {
+function remove(
+	guildId: Snowflake,
+	userId: Snowflake,
+	predicate: (expectation: Expectation, index: number) => boolean,
+) {
 	const key = keyOf(guildId, userId);
-	const remaining = expectations.get(key)?.filter((expectation) => !predicate(expectation));
+	const remaining = expectations.get(key)?.filter((expectation, index) => !predicate(expectation, index));
 	if (remaining?.length) {
 		expectations.set(key, remaining);
 	} else {
@@ -99,7 +122,7 @@ function remove(guildId: Snowflake, userId: Snowflake, predicate: (expectation: 
 function pruneExpired() {
 	const now = Date.now();
 	for (const [key, list] of expectations) {
-		const live = list.filter((expectation) => expectation.expiresAt > now);
+		const live = list.filter((expectation) => isLive(expectation, now));
 		if (live.length === 0) {
 			expectations.delete(key);
 		} else if (live.length !== list.length) {
