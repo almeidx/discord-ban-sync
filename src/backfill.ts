@@ -14,6 +14,7 @@ import ms from "pretty-ms";
 import type { Command } from "./commands.ts";
 import { GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
+import { usersWithPendingUnban } from "./liveSync.ts";
 import { error, info, warn } from "./logger.ts";
 import { performOwnAction } from "./ownActions.ts";
 
@@ -64,7 +65,7 @@ interface FetchingState {
 }
 
 interface UnionStats {
-	/** Users the backfill left out because they were unbanned during the run. */
+	/** Users the backfill left out: their unban was still being mirrored when the run started, or came during it. */
 	excludedUsers: Set<Snowflake>;
 	unionSize: number;
 }
@@ -249,7 +250,9 @@ function incompleteMarker({ fetchComplete }: FetchedGuild): string {
 function formatUnion({ excludedUsers, unionSize }: UnionStats): string[] {
 	const lines: string[] = [];
 	if (unionSize > 0) lines.push(`\n**Union:** ${unionSize.toLocaleString()} unique users`);
-	if (excludedUsers.size > 0) lines.push(`**Excluded:** ${excludedUsers.size} users unbanned during backfill`);
+	if (excludedUsers.size > 0) {
+		lines.push(`**Excluded:** ${excludedUsers.size} users unbanned just before or during backfill`);
+	}
 	return lines;
 }
 
@@ -262,7 +265,12 @@ function formatTotals(guilds: ReadonlyMap<Snowflake, GuildState>): string[] {
 
 /** Runs a backfill to its end. Replaces `lastRun` synchronously, so a second command sees the run as active. */
 async function executeRun(api: API): Promise<void> {
-	const fetching: FetchingState = { status: "fetching", guilds: new Map(), unbannedUsers: new Set() };
+	const fetching: FetchingState = {
+		status: "fetching",
+		guilds: new Map(),
+		// Read in the same synchronous step that sets `lastRun`: from then on, `registerBackfill` records unbans.
+		unbannedUsers: new Set(usersWithPendingUnban()),
+	};
 	for (const guildId of GUILD_IDS) {
 		fetching.guilds.set(guildId, { status: "waiting" });
 	}
@@ -403,7 +411,7 @@ function planGuilds(
 	}
 
 	if (excludedUsers.size > 0) {
-		info(`[Backfill] Excluded ${excludedUsers.size} users unbanned during backfill`);
+		info(`[Backfill] Excluded ${excludedUsers.size} users unbanned just before or during backfill`);
 	}
 
 	const plans = new Map<Snowflake, GuildPlan>();

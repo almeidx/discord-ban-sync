@@ -83,6 +83,7 @@ export function registerLiveSync(client: Client) {
 		if (!GUILD_IDS.has(data.guild_id) || consumeOwnAction(data.guild_id, data.user.id, "unban")) return;
 
 		info(`${guildName(data.guild_id)}: ${formatUser(data.user)} unbanned`);
+		pendingUnbans.push(data.user.id);
 		const reason = fetchUnbanReason(api, data.guild_id, data.user.id);
 		const originGuildId = data.guild_id;
 		const job: SyncJob = {
@@ -165,6 +166,16 @@ async function propagate(api: API, job: SyncJob) {
 	pendingJobs.delete(job);
 
 	info(`Processed ${actionsTaken} actions for ${userId}`);
+
+	if (action === "unban") pendingUnbans.splice(pendingUnbans.indexOf(userId), 1);
+}
+
+/** One entry per unban job, from the arrival of its event until every guild has been tried. */
+const pendingUnbans: Snowflake[] = [];
+
+/** Users whose unban is not mirrored yet, so some guilds may still list them as banned. May contain duplicates. */
+export function usersWithPendingUnban(): readonly Snowflake[] {
+	return pendingUnbans;
 }
 
 /**
