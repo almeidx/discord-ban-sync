@@ -60,7 +60,9 @@ export function registerLiveSync(client: Client) {
 		if (expected && !contested) return;
 
 		info(`${guildName(data.guild_id)}: ${formatUser(data.user)} banned`);
-		failedUnbans.delete(data.user.id);
+		// A contested event may be the bot's own echo. Unless it is taken for one, as it can be after a failed lookup,
+		// the end of its job deletes the user.
+		if (!contested) failedUnbans.delete(data.user.id);
 		const reason = fetchBanReason(api, data.guild_id, data.user.id);
 		const backfillBanOpen = [...pendingJobs].some(
 			(pending) => pending.originGuildId === data.guild_id && pending.userId === data.user.id,
@@ -163,7 +165,13 @@ async function propagate(api: API, job: SyncJob) {
 	}
 
 	if (action === "unban" && job.backfillBanOpen) {
-		if (await undoBackfillBan(api, originGuildId, userId, auditLogReason)) actionsTaken++;
+		try {
+			if (await undoBackfillBan(api, originGuildId, userId, auditLogReason)) actionsTaken++;
+		} catch (error_) {
+			error(`Failed to look up or lift the backfill's ban of ${userId} in ${guildName(originGuildId)}`, error_);
+			// Also after a failed lookup: the ban may be in place, and if there is none, the entry does no harm.
+			anyFailed = true;
+		}
 	}
 
 	pendingJobs.delete(job);
@@ -171,7 +179,8 @@ async function propagate(api: API, job: SyncJob) {
 	info(`Processed ${actionsTaken} actions for ${userId}`);
 
 	// In one synchronous step, so that a backfill starting now finds the user in one of the two.
-	// A ban event has deleted the user already, but an unban job that was still queued then may have added them again.
+	// A ban has to delete the user here as well: its event does not if it is contested, and an unban job that was still
+	// queued then may have added them again.
 	if (action === "unban") pendingUnbans.splice(pendingUnbans.indexOf(userId), 1);
 	if (action === "unban" && anyFailed) {
 		failedUnbans.add(userId);
@@ -184,9 +193,10 @@ async function propagate(api: API, job: SyncJob) {
 const pendingUnbans: Snowflake[] = [];
 
 /**
- * Users whose latest mirrored job was an unban that failed in at least one guild, if no ban event has arrived since.
- * A job tries at least every guild but its origin, which the event has settled, so its result replaces that of the
- * user's earlier jobs. Lost on restart.
+ * Users whose latest mirrored job was an unban that failed in a guild. A ban event deletes them as well, but a contested
+ * one only if it is mirrored. Lost on restart.
+ * A job replaces the result of the user's earlier ones, since it tries every guild but its origin. The exception: that
+ * a ban by the backfill could not be lifted in the origin is forgotten once a second unban there succeeds elsewhere.
  */
 const failedUnbans = new Set<Snowflake>();
 
@@ -197,7 +207,7 @@ export function usersWithIncompleteUnban(): Set<Snowflake> {
 
 /**
  * Lifts a ban by the backfill from the guild where a moderator unbanned the user, if it landed after that unban.
- * A ban with any other reason stays.
+ * A ban with any other reason stays. Resolves to whether there was a ban to lift, and rejects if it may still be there.
  */
 async function undoBackfillBan(api: API, guildId: Snowflake, userId: Snowflake, reason: string): Promise<boolean> {
 	try {
@@ -221,8 +231,7 @@ async function undoBackfillBan(api: API, guildId: Snowflake, userId: Snowflake, 
 	} catch (error_) {
 		if (error_ instanceof DiscordAPIError && error_.code === RESTJSONErrorCodes.UnknownBan) return false;
 
-		error(`Failed to look up or lift the backfill's ban of ${userId} in ${guildName(guildId)}`, error_);
-		return false;
+		throw error_;
 	}
 }
 
