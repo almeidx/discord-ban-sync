@@ -12,18 +12,18 @@ import { DELETE_MESSAGE_SECONDS, GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
 import { error, info, warn } from "./logger.ts";
 import {
+	BACKFILL_BAN_REASON,
 	type BanAction,
 	consumeOwnAction,
 	isBackfillBanOpen,
+	isBanContested,
 	liftBackfillBan,
 	ownActionsSettled,
+	ownBanReasons,
 	performOwnAction,
 } from "./ownActions.ts";
 
 const MAX_AUDIT_LOG_REASON_LENGTH = 512;
-
-/** Repeats the literal in `backfill.ts`. It tells the backfill's bans from all others. */
-const BACKFILL_BAN_REASON = "Historical ban sync";
 
 /** Unfinished jobs with {@link SyncJob.backfillBanOpen}. */
 const pendingJobs = new Set<SyncJob>();
@@ -36,9 +36,14 @@ interface SyncJob {
 	 * it may be the echo of that ban.
 	 */
 	backfillBanOpen: boolean;
+	/** Whether a ban event counts as the echo of an own ban, and is not mirrored. */
+	isEcho: Promise<boolean>;
 	originGuildId: Snowflake;
-	/** Looked up when the event arrives: the ban or its audit log entry may be gone by the time the job runs. */
-	reason: Promise<string | null>;
+	/**
+	 * Looked up when the event arrives: the ban or its audit log entry may be gone by the time the job runs.
+	 * `undefined` if the lookup of a ban failed or found none.
+	 */
+	reason: Promise<string | null | undefined>;
 	userId: Snowflake;
 }
 
@@ -48,15 +53,26 @@ let draining = false;
 /** Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order. */
 export function registerLiveSync(client: Client) {
 	client.on(GatewayDispatchEvents.GuildBanAdd, ({ api, data }) => {
-		if (!GUILD_IDS.has(data.guild_id) || consumeOwnAction(data.guild_id, data.user.id, "ban")) return;
+		if (!GUILD_IDS.has(data.guild_id)) return;
+
+		const contested = isBanContested(data.guild_id, data.user.id);
+		const expected = consumeOwnAction(data.guild_id, data.user.id, "ban");
+		if (expected && !contested) return;
 
 		info(`${guildName(data.guild_id)}: ${formatUser(data.user)} banned`);
 		const reason = fetchBanReason(api, data.guild_id, data.user.id);
 		const backfillBanOpen = [...pendingJobs].some(
 			(pending) => pending.originGuildId === data.guild_id && pending.userId === data.user.id,
 		);
+		// Those that the bot sends during the lookup count as well, and the lookup can outlast the ones known now.
+		const reasonsAtArrival = ownBanReasons(data.guild_id, data.user.id);
+		const isEcho = reason.then((text) => {
+			if (!contested) return backfillBanOpen && text === BACKFILL_BAN_REASON;
+			if (text === undefined) return expected;
+			return [...reasonsAtArrival, ...ownBanReasons(data.guild_id, data.user.id)].some((own) => own === text);
+		});
 		const originGuildId = data.guild_id;
-		const job: SyncJob = { action: "ban", backfillBanOpen, originGuildId, reason, userId: data.user.id };
+		const job: SyncJob = { action: "ban", backfillBanOpen, isEcho, originGuildId, reason, userId: data.user.id };
 		if (backfillBanOpen) pendingJobs.add(job);
 		enqueue(api, job);
 	});
@@ -69,7 +85,14 @@ export function registerLiveSync(client: Client) {
 		info(`${guildName(data.guild_id)}: ${formatUser(data.user)} unbanned`);
 		const reason = fetchUnbanReason(api, data.guild_id, data.user.id);
 		const originGuildId = data.guild_id;
-		const job: SyncJob = { action: "unban", backfillBanOpen, originGuildId, reason, userId: data.user.id };
+		const job: SyncJob = {
+			action: "unban",
+			backfillBanOpen,
+			isEcho: Promise.resolve(false),
+			originGuildId,
+			reason,
+			userId: data.user.id,
+		};
 		if (backfillBanOpen) pendingJobs.add(job);
 		enqueue(api, job);
 	});
@@ -96,9 +119,9 @@ async function drain(api: API) {
 async function propagate(api: API, job: SyncJob) {
 	const { action, originGuildId, userId } = job;
 	const reason = await job.reason;
-	if (action === "ban" && job.backfillBanOpen && reason === BACKFILL_BAN_REASON) {
+	if (await job.isEcho) {
 		pendingJobs.delete(job);
-		info(`Not mirroring the backfill's ban of ${userId} in ${guildName(originGuildId)}`);
+		info(`Not mirroring the ban of ${userId} in ${guildName(originGuildId)}: taken for the bot's own`);
 		return;
 	}
 
@@ -127,7 +150,7 @@ async function propagate(api: API, job: SyncJob) {
 							: await unbanUser(api, guildId, userId, auditLogReason);
 					return done ? [userId] : [];
 				},
-				"live-sync",
+				auditLogReason,
 			);
 			actionsTaken += applied.length;
 		} catch (error_) {
@@ -156,14 +179,14 @@ async function undoBackfillBan(api: API, guildId: Snowflake, userId: Snowflake, 
 		const ban = await api.guilds.getMemberBan(guildId, userId);
 		if (ban.reason !== BACKFILL_BAN_REASON) return false;
 
-		// A pending ban event is newer than the unban. If it was not the backfill's ban, a moderator has banned again, even
+		// A pending ban event is newer than the unban. If it was not an echo, a moderator has banned again, even
 		// if that ban is gone by now. The loop also visits jobs that are added while it waits.
 		for (const job of pendingJobs) {
 			if (job.action !== "ban" || job.originGuildId !== guildId || job.userId !== userId) continue;
-			if ((await job.reason) !== BACKFILL_BAN_REASON) return false;
+			if (!(await job.isEcho)) return false;
 		}
 
-		const lifted = await liftBackfillBan(guildId, userId, async () =>
+		const lifted = await liftBackfillBan(guildId, userId, reason, async () =>
 			(await unbanUser(api, guildId, userId, reason)) ? [userId] : [],
 		);
 		return lifted.length > 0;
@@ -207,13 +230,13 @@ async function unbanUser(api: API, guildId: Snowflake, userId: Snowflake, reason
 }
 
 // GUILD_BAN_ADD carries no reason; the ban object does.
-async function fetchBanReason(api: API, guildId: Snowflake, userId: Snowflake): Promise<string | null> {
+async function fetchBanReason(api: API, guildId: Snowflake, userId: Snowflake): Promise<string | null | undefined> {
 	try {
 		const ban = await api.guilds.getMemberBan(guildId, userId);
 		return ban.reason;
 	} catch (error_) {
 		error(`Failed to fetch ban reason for ${userId} in ${guildName(guildId)}`, error_);
-		return null;
+		return undefined;
 	}
 }
 
