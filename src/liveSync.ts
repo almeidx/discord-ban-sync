@@ -60,6 +60,7 @@ export function registerLiveSync(client: Client) {
 		if (expected && !contested) return;
 
 		info(`${guildName(data.guild_id)}: ${formatUser(data.user)} banned`);
+		failedUnbans.delete(data.user.id);
 		const reason = fetchBanReason(api, data.guild_id, data.user.id);
 		const backfillBanOpen = [...pendingJobs].some(
 			(pending) => pending.originGuildId === data.guild_id && pending.userId === data.user.id,
@@ -135,6 +136,7 @@ async function propagate(api: API, job: SyncJob) {
 			: fullReason;
 
 	let actionsTaken = 0;
+	let anyFailed = false;
 
 	for (const guildId of GUILD_IDS) {
 		if (guildId === originGuildId) continue;
@@ -156,6 +158,7 @@ async function propagate(api: API, job: SyncJob) {
 			actionsTaken += applied.length;
 		} catch (error_) {
 			error(`Failed to ${action} ${userId} in ${guildName(guildId)}`, error_);
+			anyFailed = true;
 		}
 	}
 
@@ -167,15 +170,29 @@ async function propagate(api: API, job: SyncJob) {
 
 	info(`Processed ${actionsTaken} actions for ${userId}`);
 
+	// In one synchronous step, so that a backfill starting now finds the user in one of the two.
+	// A ban event has deleted the user already, but an unban job that was still queued then may have added them again.
 	if (action === "unban") pendingUnbans.splice(pendingUnbans.indexOf(userId), 1);
+	if (action === "unban" && anyFailed) {
+		failedUnbans.add(userId);
+	} else {
+		failedUnbans.delete(userId);
+	}
 }
 
 /** One entry per unban job, from the arrival of its event until every guild has been tried. */
 const pendingUnbans: Snowflake[] = [];
 
-/** Users whose unban is not mirrored yet, so some guilds may still list them as banned. May contain duplicates. */
-export function usersWithPendingUnban(): readonly Snowflake[] {
-	return pendingUnbans;
+/**
+ * Users whose latest mirrored job was an unban that failed in at least one guild, if no ban event has arrived since.
+ * A job tries at least every guild but its origin, which the event has settled, so its result replaces that of the
+ * user's earlier jobs. Lost on restart.
+ */
+const failedUnbans = new Set<Snowflake>();
+
+/** A new set of the users whose unban has not reached every guild, so some guilds may still list them as banned. */
+export function usersWithIncompleteUnban(): Set<Snowflake> {
+	return new Set([...pendingUnbans, ...failedUnbans]);
 }
 
 /**
