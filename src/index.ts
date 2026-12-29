@@ -22,7 +22,7 @@ const rest = new REST().setToken(DISCORD_TOKEN);
 const gateway = new WebSocketManager({
 	intents:
 		GatewayIntentBits.Guilds | // GUILD_CREATE, GUILD_DELETE, GUILD_UPDATE
-		GatewayIntentBits.GuildModeration, // GUILD_BAN_ADD, GUILD_BAN_REMOVE
+		GatewayIntentBits.GuildModeration, // GUILD_AUDIT_LOG_ENTRY_CREATE
 	token: DISCORD_TOKEN,
 });
 
@@ -34,7 +34,7 @@ client.on(GatewayDispatchEvents.Ready, ({ data }) => {
 });
 
 registerGuildTracking(client, botUser.id);
-registerLiveSync(client);
+registerLiveSync(client, botUser.id);
 registerBackfill(client);
 registerCommands(client, [pingCommand, backfillBansCommand, backfillStatusCommand]);
 

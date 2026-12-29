@@ -10,6 +10,7 @@ A Discord bot that automatically synchronizes bans between multiple Discord serv
   - [Cloning Repository](#cloning-repository)
   - [Environment Setup](#environment-setup)
 - [Configuration](#configuration)
+- [Permissions](#permissions)
 - [Usage](#usage)
   - [Running with Docker](#running-with-docker)
   - [Running Locally](#running-locally)
@@ -61,6 +62,16 @@ cp .env.example .env
 | `DISCORD_TOKEN`          | Your Discord bot token                                                     | `your-bot-token-here`                   | Yes      |
 | `GUILD_IDS`              | Comma/Newline-separated list of server IDs                                 | `123456789012345678,123456789012345678` | Yes      |
 | `DELETE_MESSAGE_SECONDS` | Amount of seconds of messages to delete from users when banning (0-604800) | `604800` (7 days)                       | No (0)   |
+
+## Permissions
+
+The bot needs these permissions in every configured server:
+
+| Permission       | Used for                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------ |
+| `Ban Members`    | Banning and unbanning users                                                          |
+| `View Audit Log` | Noticing bans and unbans. Without it, those made in that server are not synchronized |
+| `Manage Server`  | Synchronizing existing bans with `/backfill-bans`                                    |
 
 ## Usage
 
