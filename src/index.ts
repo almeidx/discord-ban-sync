@@ -10,6 +10,7 @@ import { registerLiveSync } from "./liveSync.ts";
 import { error, info } from "./logger.ts";
 import { registerPermissionChecks } from "./permissions.ts";
 import { pingCommand } from "./ping.ts";
+import { registerShutdown } from "./shutdown.ts";
 
 process.on("unhandledRejection", (reason) => {
 	error("Unhandled promise rejection", reason);
@@ -19,6 +20,8 @@ process.on("uncaughtException", (error_) => {
 	error("Uncaught exception, exiting", error_);
 	process.exit(1);
 });
+
+registerShutdown();
 
 const BULK_BAN_ROUTE = "/guilds/:id/bulk-ban";
 

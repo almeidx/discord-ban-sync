@@ -132,6 +132,7 @@ docker pull ghcr.io/almeidx/discord-ban-sync:latest
 ```bash
 docker run -d \
   --name discord-ban-sync \
+  --stop-timeout 30 \
   -e DISCORD_TOKEN=your-bot-token-here \
   -e GUILD_IDS=123456789012345678,987654321098765432 \
   -e DELETE_MESSAGE_SECONDS=604800 \
@@ -144,7 +145,7 @@ docker run -d \
 docker logs -f discord-ban-sync
 ```
 
-4. Stop the container:
+4. Stop the container. The bot first finishes the bans and unbans it is synchronizing, for up to 25 seconds. Without `--stop-timeout 30`, Docker kills it after 10 seconds.
 
 ```bash
 docker stop discord-ban-sync
