@@ -141,6 +141,10 @@ docker stop discord-ban-sync
 docker rm discord-ban-sync
 ```
 
+#### Health check
+
+`docker ps` shows the container as `unhealthy` when Discord has not confirmed the bot's connection for three minutes. Docker does not restart unhealthy containers by itself.
+
 ### Running locally
 
 First off, setup the environment:
