@@ -73,6 +73,8 @@ The bot needs these permissions in every configured server, and logs a warning w
 | `View Audit Log` | Noticing bans and unbans. Without it, those made in that server are not synchronized |
 | `Manage Server`  | Synchronizing existing bans with `/backfill-bans`                                    |
 
+Other programs that use the same bot token are not supported. Their bans and unbans are not synchronized and may be undone.
+
 ## Usage
 
 ### Running with Docker
