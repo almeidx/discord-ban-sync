@@ -65,7 +65,7 @@ cp .env.example .env
 
 ## Permissions
 
-The bot needs these permissions in every configured server:
+The bot needs these permissions in every configured server, and logs a warning when it lacks or loses one:
 
 | Permission       | Used for                                                                             |
 | ---------------- | ------------------------------------------------------------------------------------ |

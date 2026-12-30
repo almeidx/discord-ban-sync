@@ -7,6 +7,7 @@ import { DISCORD_TOKEN } from "./config.ts";
 import { registerGuildTracking } from "./guilds.ts";
 import { registerLiveSync } from "./liveSync.ts";
 import { error, info } from "./logger.ts";
+import { registerPermissionChecks } from "./permissions.ts";
 import { pingCommand } from "./ping.ts";
 
 process.on("unhandledRejection", (reason) => {
@@ -21,7 +22,7 @@ process.on("uncaughtException", (error_) => {
 const rest = new REST().setToken(DISCORD_TOKEN);
 const gateway = new WebSocketManager({
 	intents:
-		GatewayIntentBits.Guilds | // GUILD_CREATE, GUILD_DELETE, GUILD_UPDATE
+		GatewayIntentBits.Guilds | // GUILD_CREATE, GUILD_DELETE, GUILD_UPDATE, GUILD_ROLE_*
 		GatewayIntentBits.GuildModeration, // GUILD_AUDIT_LOG_ENTRY_CREATE
 	token: DISCORD_TOKEN,
 });
@@ -33,7 +34,8 @@ client.on(GatewayDispatchEvents.Ready, ({ data }) => {
 	info(`Logged in as ${data.user.username}`);
 });
 
-registerGuildTracking(client, botUser.id);
+registerGuildTracking(client);
+registerPermissionChecks(client, botUser.id);
 registerLiveSync(client, botUser.id);
 registerBackfill(client);
 registerCommands(client, [pingCommand, backfillBansCommand, backfillStatusCommand]);
