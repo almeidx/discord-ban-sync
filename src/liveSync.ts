@@ -3,6 +3,7 @@ import {
 	AuditLogEvent,
 	type Client,
 	GatewayDispatchEvents,
+	type GatewayGuildAuditLogEntryCreateDispatchData,
 	RESTJSONErrorCodes,
 	type Snowflake,
 } from "@discordjs/core";
@@ -35,64 +36,94 @@ interface SyncJob {
 /** Settles once every job so far has run. Never rejects, so a failed job cannot stop the ones behind it. */
 let lastJob = Promise.resolve();
 
+/** Jobs, repeated actions, and entries of which it is not decided yet whether they need a job. */
+const unfinished = new Set<Promise<unknown>>();
+
+function track(promise: Promise<unknown>) {
+	const tracked = promise
+		.catch((error_) => {
+			error("Unexpected error in live sync", error_);
+		})
+		.finally(() => unfinished.delete(tracked));
+	unfinished.add(tracked);
+}
+
+/** Resolves once live sync has nothing left to do, except for retries. */
+export async function finishSyncing() {
+	while (unfinished.size > 0) await Promise.all(unfinished);
+}
+
+/** To be called before the bot exits, which loses these jobs. */
+export function warnIncompleteJobs() {
+	for (const { action, missing, userId } of latestJobs.values()) {
+		if (missing.size === 0) continue;
+		const names = [...missing].map((guildId) => guildName(guildId)).join(", ");
+		warn(`The ${action} of ${userId} may not have reached ${names}, and will not be retried`);
+	}
+}
+
 /** Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order. */
 export function registerLiveSync(client: Client, botUserId: Snowflake) {
 	// The ban events do not say who acted, so the bot's own bans and unbans could not be told from a moderator's.
-	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, async ({ api, data: entry }) => {
-		const { action_type, guild_id: guildId, target_id: userId, user_id: author } = entry;
-		if (action_type !== AuditLogEvent.MemberBanAdd && action_type !== AuditLogEvent.MemberBanRemove) return;
-		if (!userId || !GUILD_IDS.has(guildId)) return;
-
-		const action = action_type === AuditLogEvent.MemberBanAdd ? "ban" : "unban";
-		// Without an author, the reason can still say that it is the backfill's.
-		let isOwn = author ? author === botUserId : action === "ban" && entry.reason === BACKFILL_BAN_REASON;
-		const bulkBan = isOwn || !author ? findBulkBan(guildId, userId) : undefined;
-		const isCandidate = action === "ban" && (!entry.reason || entry.reason === BACKFILL_BAN_REASON);
-		if (isOwn) {
-			if (isCandidate) bulkBan?.seen.set(userId, true);
-			// It can have undone a ban that is not known to be a moderator's yet.
-			const pending = bulkBan?.decisions.findLast((other) => other.userId === userId);
-			if (pending) await pending.decision;
-		} else if (bulkBan && isCandidate) {
-			const decision = isFromBulkBan(api, bulkBan, userId);
-			bulkBan.decisions.push({ decision, userId });
-			const decided = await decision;
-			if (decided === undefined) return;
-			isOwn = decided;
-		}
-
-		if (isOwn) {
-			const latest = latestJobs.get(userId);
-			// In every other guild, the job runs after the bot's older actions.
-			if (latest?.originGuildId !== guildId) return;
-
-			if (latest.action === action) {
-				latest.missing.delete(guildId);
-			} else if (isNewer(entry.id, latest.entryId)) {
-				// An older action of the bot took effect after the moderator's.
-				info(`${guildName(guildId)}: the bot's account undid the ${latest.action} of ${userId}, repeating it`);
-				latest.missing.add(guildId);
-				void apply(api, latest, guildId);
-			}
-			return;
-		}
-
-		const verb = action === "ban" ? "Banned" : "Unbanned";
-		info(`${guildName(guildId)}: ${userId} ${verb.toLowerCase()}`);
-		const origin = `${verb} from ${guildName(guildId)}`;
-		const job: SyncJob = {
-			action,
-			// If the backfill has just asked to ban the user there, it could be its own after all, which deletes no messages.
-			deleteMessageSeconds: bulkBan && isCandidate ? 0 : DELETE_MESSAGE_SECONDS,
-			entryId: entry.id,
-			missing: new Set([...GUILD_IDS].filter((id) => id !== guildId)),
-			originGuildId: guildId,
-			reason: truncate(entry.reason ? `${origin} for: ${entry.reason}` : origin),
-			userId,
-		};
-		latestJobs.set(userId, job);
-		enqueue(api, job);
+	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, ({ api, data }) => {
+		track(handleEntry(api, data, botUserId));
 	});
+}
+
+async function handleEntry(api: API, entry: GatewayGuildAuditLogEntryCreateDispatchData, botUserId: Snowflake) {
+	const { action_type, guild_id: guildId, target_id: userId, user_id: author } = entry;
+	if (action_type !== AuditLogEvent.MemberBanAdd && action_type !== AuditLogEvent.MemberBanRemove) return;
+	if (!userId || !GUILD_IDS.has(guildId)) return;
+
+	const action = action_type === AuditLogEvent.MemberBanAdd ? "ban" : "unban";
+	// Without an author, the reason can still say that it is the backfill's.
+	let isOwn = author ? author === botUserId : action === "ban" && entry.reason === BACKFILL_BAN_REASON;
+	const bulkBan = isOwn || !author ? findBulkBan(guildId, userId) : undefined;
+	const isCandidate = action === "ban" && (!entry.reason || entry.reason === BACKFILL_BAN_REASON);
+	if (isOwn) {
+		if (isCandidate) bulkBan?.seen.set(userId, true);
+		// It can have undone a ban that is not known to be a moderator's yet.
+		const pending = bulkBan?.decisions.findLast((other) => other.userId === userId);
+		if (pending) await pending.decision;
+	} else if (bulkBan && isCandidate) {
+		const decision = isFromBulkBan(api, bulkBan, userId);
+		bulkBan.decisions.push({ decision, userId });
+		const decided = await decision;
+		if (decided === undefined) return;
+		isOwn = decided;
+	}
+
+	if (isOwn) {
+		const latest = latestJobs.get(userId);
+		// In every other guild, the job runs after the bot's older actions.
+		if (latest?.originGuildId !== guildId) return;
+
+		if (latest.action === action) {
+			latest.missing.delete(guildId);
+		} else if (isNewer(entry.id, latest.entryId)) {
+			// An older action of the bot took effect after the moderator's.
+			info(`${guildName(guildId)}: the bot's account undid the ${latest.action} of ${userId}, repeating it`);
+			latest.missing.add(guildId);
+			track(apply(api, latest, guildId));
+		}
+		return;
+	}
+
+	const verb = action === "ban" ? "Banned" : "Unbanned";
+	info(`${guildName(guildId)}: ${userId} ${verb.toLowerCase()}`);
+	const origin = `${verb} from ${guildName(guildId)}`;
+	const job: SyncJob = {
+		action,
+		// If the backfill has just asked to ban the user there, it could be its own after all, which deletes no messages.
+		deleteMessageSeconds: bulkBan && isCandidate ? 0 : DELETE_MESSAGE_SECONDS,
+		entryId: entry.id,
+		missing: new Set([...GUILD_IDS].filter((id) => id !== guildId)),
+		originGuildId: guildId,
+		reason: truncate(entry.reason ? `${origin} for: ${entry.reason}` : origin),
+		userId,
+	};
+	latestJobs.set(userId, job);
+	enqueue(api, job);
 }
 
 interface BulkBan {
@@ -198,6 +229,7 @@ function enqueue(api: API, job: SyncJob) {
 		.catch((error_) => {
 			error(`Failed to sync ${job.action} of ${job.userId} from ${guildName(job.originGuildId)}`, error_);
 		});
+	track(lastJob);
 }
 
 async function propagate(api: API, job: SyncJob) {
