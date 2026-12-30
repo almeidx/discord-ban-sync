@@ -1,7 +1,7 @@
 import { Client, GatewayDispatchEvents, GatewayIntentBits } from "@discordjs/core";
 import { REST } from "@discordjs/rest";
 import { WebSocketManager } from "@discordjs/ws";
-import { backfillBansCommand, backfillStatusCommand, registerBackfill } from "./backfill.ts";
+import { backfillStatusCommand, createBackfillBansCommand, registerBackfill } from "./backfill.ts";
 import { registerCommands } from "./commands.ts";
 import { DISCORD_TOKEN, HEALTH_FILE } from "./config.ts";
 import { registerGuildTracking } from "./guilds.ts";
@@ -48,7 +48,7 @@ registerGuildTracking(client);
 registerPermissionChecks(client, botUser.id);
 registerLiveSync(client, botUser.id);
 registerBackfill(client);
-registerCommands(client, [pingCommand, backfillBansCommand, backfillStatusCommand]);
+registerCommands(client, [pingCommand, createBackfillBansCommand(client, botUser.id), backfillStatusCommand]);
 
 await gateway.connect({
 	gatewayInformation: await client.api.gateway.getBot(),

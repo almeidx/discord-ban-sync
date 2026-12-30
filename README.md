@@ -11,6 +11,7 @@ A Discord bot that automatically synchronizes bans between multiple Discord serv
   - [Environment Setup](#environment-setup)
 - [Configuration](#configuration)
 - [Permissions](#permissions)
+- [Synchronizing existing bans](#synchronizing-existing-bans)
 - [Usage](#usage)
   - [Running with Docker](#running-with-docker)
   - [Running Locally](#running-locally)
@@ -74,6 +75,15 @@ The bot needs these permissions in every configured server, and logs a warning w
 | `Manage Server`  | Synchronizing existing bans with `/backfill-bans`                                    |
 
 Other programs that use the same bot token are not supported. Their bans and unbans are not synchronized and may be undone.
+
+## Synchronizing existing bans
+
+The bot synchronizes new bans by itself. To synchronize those from before, use `/backfill-bans`. It compares the ban lists of all servers and bans users where their ban is missing. `/backfill-status` shows the progress.
+
+| `users`             | Who is banned                                                                                                                                       |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `members` (default) | Only users who are members of the server at that time. Those who join later are banned by the next run                                              |
+| `everyone`          | Also users who are not members. Discord limits how many of them can be banned, so with large ban lists, a server can be left incomplete in each run |
 
 ## Usage
 
