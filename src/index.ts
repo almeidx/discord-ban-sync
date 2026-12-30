@@ -20,7 +20,14 @@ process.on("uncaughtException", (error_) => {
 	process.exit(1);
 });
 
-const rest = new REST().setToken(DISCORD_TOKEN);
+const BULK_BAN_ROUTE = "/guilds/:id/bulk-ban";
+
+const rest = new REST({
+	// Without a proper answer, Discord may still be banning the users, so the backfill goes on with others instead.
+	retryBackoff: (route) => (route === BULK_BAN_ROUTE ? null : 0),
+	// Discord can take longer than the default of 15 seconds for a bulk ban.
+	timeout: (route) => (route === BULK_BAN_ROUTE ? 120_000 : 15_000),
+}).setToken(DISCORD_TOKEN);
 const gateway = new WebSocketManager({
 	intents:
 		GatewayIntentBits.Guilds | // GUILD_CREATE, GUILD_DELETE, GUILD_UPDATE, GUILD_ROLE_*

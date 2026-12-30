@@ -23,7 +23,10 @@ const BAN_PAGE_SIZE = 1_000;
 const FETCH_DELAY_MS = 250;
 const MAX_FETCH_RETRIES = 8;
 const MAX_FETCH_BACKOFF_MS = 60_000;
-const BULK_BAN_CHUNK_SIZE = 200;
+// Discord allows 200, but took more than 15 seconds for each request with that many.
+const BULK_BAN_CHUNK_SIZE = 50;
+const MAX_UNANSWERED_CHUNKS = 3;
+const UNANSWERED_CHUNK_DELAY_MS = 30_000;
 
 interface FetchedGuild {
 	/** `false` when Discord's ban-fetch cap cut the fetch short. */
@@ -34,6 +37,8 @@ interface ApplyProgress extends FetchedGuild {
 	applied: number;
 	failed: number;
 	toApply: number;
+	/** Users of requests without a proper answer from Discord, who may have been banned. */
+	unanswered: number;
 }
 
 type GuildFetchState =
@@ -50,7 +55,7 @@ interface QueuedGuild extends FetchedGuild {
 /** What the ban diff decided for a guild. */
 type GuildPlan = QueuedGuild | (FetchedGuild & { status: "synced" });
 
-/** `blocked`: the non-member ban cap was hit. `stopped`: an unexpected error was thrown. */
+/** `blocked`: the non-member ban cap was hit. `stopped`: an unexpected error, or several chunks in a row without an answer. */
 type GuildOutcome =
 	| (ApplyProgress & { status: "applied" | "blocked" | "stopped" })
 	| (FetchedGuild & { status: "synced" });
@@ -159,6 +164,7 @@ export const backfillStatusCommand: Command = {
 function summarize(guilds: ReadonlyMap<Snowflake, GuildState>) {
 	let applied = 0;
 	let failed = 0;
+	let unanswered = 0;
 	const blocked: Snowflake[] = [];
 	for (const [guildId, guild] of guilds) {
 		let progress: ApplyProgress | null;
@@ -184,10 +190,11 @@ function summarize(guilds: ReadonlyMap<Snowflake, GuildState>) {
 		if (progress) {
 			applied += progress.applied;
 			failed += progress.failed;
+			unanswered += progress.unanswered;
 		}
 	}
 
-	return { applied, blocked, failed };
+	return { applied, blocked, failed, unanswered };
 }
 
 function formatStatus({ startedAt, state }: BackfillRun): string {
@@ -259,8 +266,11 @@ function formatUnion({ excludedUsers, unionSize }: UnionStats): string[] {
 }
 
 function formatTotals(guilds: ReadonlyMap<Snowflake, GuildState>): string[] {
-	const { applied, blocked, failed } = summarize(guilds);
+	const { applied, blocked, failed, unanswered } = summarize(guilds);
 	const lines = [`**Applied:** ${applied.toLocaleString()} | **Failed:** ${failed.toLocaleString()}`];
+	if (unanswered > 0) {
+		lines.push(`**Unknown:** ${unanswered.toLocaleString()}, Discord did not answer but may have banned them`);
+	}
 	if (blocked.length > 0) lines.push(`**Blocked guilds:** ${blocked.map((id) => guildName(id)).join(", ")}`);
 	return lines;
 }
@@ -308,8 +318,8 @@ async function executeRun(api: API): Promise<void> {
 }
 
 function formatLogTotals(guilds: ReadonlyMap<Snowflake, GuildState>): string {
-	const { applied, blocked, failed } = summarize(guilds);
-	return `${guilds.size} guilds, ${applied.toLocaleString()} applied, ${failed.toLocaleString()} failed, ${blocked.length} blocked`;
+	const { applied, blocked, failed, unanswered } = summarize(guilds);
+	return `${guilds.size} guilds, ${applied.toLocaleString()} applied, ${failed.toLocaleString()} failed, ${unanswered.toLocaleString()} unknown, ${blocked.length} blocked`;
 }
 
 async function fetchAllBans(api: API, guilds: Map<Snowflake, GuildFetchState>): Promise<Map<Snowflake, FetchedBans>> {
@@ -457,7 +467,15 @@ async function applyGuildBans(
 ): Promise<GuildOutcome> {
 	const name = guildName(guildId);
 	const totalChunks = Math.ceil(userIds.length / BULK_BAN_CHUNK_SIZE);
-	const progress = { status: "applying" as const, applied: 0, failed: 0, fetchComplete, toApply: userIds.length };
+	const progress = {
+		status: "applying" as const,
+		applied: 0,
+		failed: 0,
+		fetchComplete,
+		toApply: userIds.length,
+		unanswered: 0,
+	};
+	let unansweredChunks = 0;
 
 	for (let i = 0; i < totalChunks; i++) {
 		const planned = userIds.slice(i * BULK_BAN_CHUNK_SIZE, (i + 1) * BULK_BAN_CHUNK_SIZE);
@@ -484,6 +502,7 @@ async function applyGuildBans(
 
 		forgetUnbans(chunk);
 
+		const chunkStart = Date.now();
 		try {
 			const banned = await performOwnAction(guildId, chunk, () =>
 				trackBulkBan(guildId, chunk, async () => {
@@ -500,10 +519,26 @@ async function applyGuildBans(
 
 			progress.applied += banned.length;
 			progress.failed += chunk.length - banned.length;
+			unansweredChunks = 0;
 		} catch (err) {
+			// Mostly timeouts, network errors and statuses of 500 and above.
+			if (!(err instanceof DiscordAPIError)) {
+				progress.unanswered += chunk.length;
+				if (++unansweredChunks < MAX_UNANSWERED_CHUNKS) {
+					warn(
+						`[Backfill] ${name}: no answer for chunk ${i + 1}/${totalChunks} after ${ms(Date.now() - chunkStart)}, going on with the next one: ${String(err)}`,
+					);
+					await sleep(UNANSWERED_CHUNK_DELAY_MS);
+					continue;
+				}
+			}
+
 			if (err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.FailedToBanUsers) {
+				unansweredChunks = 0;
 				progress.failed += chunk.length;
-				warn(`[Backfill] ${name}: all ${chunk.length} users failed to ban in chunk ${i + 1}/${totalChunks}`);
+				warn(
+					`[Backfill] ${name}: all ${chunk.length} users failed to ban in chunk ${i + 1}/${totalChunks} (${ms(Date.now() - chunkStart)})`,
+				);
 				continue;
 			}
 
@@ -520,7 +555,7 @@ async function applyGuildBans(
 		}
 
 		info(
-			`[Backfill] ${name}: chunk ${i + 1}/${totalChunks} — ${progress.applied.toLocaleString()} banned, ${progress.failed.toLocaleString()} failed`,
+			`[Backfill] ${name}: chunk ${i + 1}/${totalChunks} — ${progress.applied.toLocaleString()} banned, ${progress.failed.toLocaleString()} failed (${ms(Date.now() - chunkStart)})`,
 		);
 	}
 
