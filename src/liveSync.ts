@@ -32,8 +32,8 @@ interface SyncJob {
 	userId: Snowflake;
 }
 
-const queue: SyncJob[] = [];
-let draining = false;
+/** Settles once every job so far has run. Never rejects, so a failed job cannot stop the ones behind it. */
+let lastJob = Promise.resolve();
 
 /** Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order. */
 export function registerLiveSync(client: Client, botUserId: Snowflake) {
@@ -193,21 +193,11 @@ async function isBackfillBanInPlace(
 }
 
 function enqueue(api: API, job: SyncJob) {
-	queue.push(job);
-	void drain(api);
-}
-
-async function drain(api: API) {
-	if (draining) return;
-	draining = true;
-
-	try {
-		for (let job = queue.shift(); job; job = queue.shift()) {
-			await propagate(api, job);
-		}
-	} finally {
-		draining = false;
-	}
+	lastJob = lastJob
+		.then(() => propagate(api, job))
+		.catch((error_) => {
+			error(`Failed to sync ${job.action} of ${job.userId} from ${guildName(job.originGuildId)}`, error_);
+		});
 }
 
 async function propagate(api: API, job: SyncJob) {
