@@ -3,7 +3,6 @@ import {
 	AuditLogEvent,
 	type Client,
 	GatewayDispatchEvents,
-	type GatewayGuildAuditLogEntryCreateDispatchData,
 	RESTJSONErrorCodes,
 	type Snowflake,
 } from "@discordjs/core";
@@ -21,6 +20,8 @@ const BULK_BAN_ENTRY_TTL_MS = 600_000;
 /** A moderator's ban or unban, which every configured guild has to end up with. */
 interface SyncJob {
 	action: "ban" | "unban";
+	/** For the guilds other than the origin, where the moderator has decided about the messages. */
+	deleteMessageSeconds: number;
 	entryId: Snowflake;
 	/** The guilds where it still has to be applied, or could not be. */
 	missing: Set<Snowflake>;
@@ -36,13 +37,30 @@ let draining = false;
 /** Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order. */
 export function registerLiveSync(client: Client, botUserId: Snowflake) {
 	// The ban events do not say who acted, so the bot's own bans and unbans could not be told from a moderator's.
-	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, ({ api, data: entry }) => {
-		const { action_type, guild_id: guildId, target_id: userId } = entry;
+	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, async ({ api, data: entry }) => {
+		const { action_type, guild_id: guildId, target_id: userId, user_id: author } = entry;
 		if (action_type !== AuditLogEvent.MemberBanAdd && action_type !== AuditLogEvent.MemberBanRemove) return;
 		if (!userId || !GUILD_IDS.has(guildId)) return;
 
 		const action = action_type === AuditLogEvent.MemberBanAdd ? "ban" : "unban";
-		if (isOwnEntry(entry, botUserId)) {
+		// Without an author, the reason can still say that it is the backfill's.
+		let isOwn = author ? author === botUserId : action === "ban" && entry.reason === BACKFILL_BAN_REASON;
+		const bulkBan = isOwn || !author ? findBulkBan(guildId, userId) : undefined;
+		const isCandidate = action === "ban" && (!entry.reason || entry.reason === BACKFILL_BAN_REASON);
+		if (isOwn) {
+			if (isCandidate) bulkBan?.seen.set(userId, true);
+			// It can have undone a ban that is not known to be a moderator's yet.
+			const pending = bulkBan?.decisions.findLast((other) => other.userId === userId);
+			if (pending) await pending.decision;
+		} else if (bulkBan && isCandidate) {
+			const decision = isFromBulkBan(api, bulkBan, userId);
+			bulkBan.decisions.push({ decision, userId });
+			const decided = await decision;
+			if (decided === undefined) return;
+			isOwn = decided;
+		}
+
+		if (isOwn) {
 			const latest = latestJobs.get(userId);
 			// In every other guild, the job runs after the bot's older actions.
 			if (latest?.originGuildId !== guildId) return;
@@ -63,6 +81,8 @@ export function registerLiveSync(client: Client, botUserId: Snowflake) {
 		const origin = `${verb} from ${guildName(guildId)}`;
 		const job: SyncJob = {
 			action,
+			// If the backfill has just asked to ban the user there, it could be its own after all, which deletes no messages.
+			deleteMessageSeconds: bulkBan && isCandidate ? 0 : DELETE_MESSAGE_SECONDS,
 			entryId: entry.id,
 			missing: new Set([...GUILD_IDS].filter((id) => id !== guildId)),
 			originGuildId: guildId,
@@ -74,13 +94,21 @@ export function registerLiveSync(client: Client, botUserId: Snowflake) {
 	});
 }
 
-/** A bulk ban by the backfill, with the users whose entries have not arrived. */
 interface BulkBan {
+	/** Those whom the response lists as banned. Without a response, all. */
+	banned: ReadonlySet<Snowflake>;
+	/** Whether the bot caused the bans whose entries have neither an author nor a reason. */
+	decisions: { decision: Promise<unknown>; userId: Snowflake }[];
 	guildId: Snowflake;
-	userIds: Set<Snowflake>;
+	/** Resolves with the response, or once there will be none. */
+	responded: Promise<void>;
+	/** Those of whom an entry has arrived that can be of this bulk ban, and whether it certainly is. */
+	seen: Map<Snowflake, boolean>;
+	userIds: ReadonlySet<Snowflake>;
 }
 
-const bulkBans = new Set<BulkBan>();
+/** Those by the backfill, until ten minutes after the response. */
+const bulkBans: BulkBan[] = [];
 
 /**
  * Runs `call`, which sends a bulk ban with {@link BACKFILL_BAN_REASON} and resolves to the users it banned.
@@ -93,36 +121,74 @@ export async function trackBulkBan(
 	userIds: readonly Snowflake[],
 	call: () => Promise<readonly Snowflake[]>,
 ): Promise<readonly Snowflake[]> {
-	// Entries can arrive before the response.
-	const bulkBan: BulkBan = { guildId, userIds: new Set(userIds) };
-	bulkBans.add(bulkBan);
+	const { promise: responded, resolve: respond } = Promise.withResolvers<void>();
+	const users = new Set(userIds);
+	const bulkBan: BulkBan = { banned: users, decisions: [], guildId, responded, seen: new Map(), userIds: users };
+	bulkBans.push(bulkBan);
 
 	try {
 		const banned = await call();
-		bulkBan.userIds = bulkBan.userIds.intersection(new Set(banned));
+		// Discord does not list users as banned who already were.
+		bulkBan.banned = new Set(banned);
 		return banned;
 	} catch (err) {
-		// After any other error, some users may have been banned.
-		if (err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.FailedToBanUsers) bulkBan.userIds.clear();
+		// Without an answer, they may have been banned.
+		if (err instanceof DiscordAPIError) bulkBan.banned = new Set();
 		throw err;
 	} finally {
+		respond();
+		// The bot's next action on these users could lift a ban before it is looked up. More can be added meanwhile.
+		for (const { decision } of bulkBan.decisions) await decision;
 		// Not every entry comes: a user may have been banned before, or the bot may not be allowed to view the audit log.
-		setTimeout(() => bulkBans.delete(bulkBan), BULK_BAN_ENTRY_TTL_MS).unref();
+		setTimeout(() => bulkBans.splice(bulkBans.indexOf(bulkBan), 1), BULK_BAN_ENTRY_TTL_MS).unref();
 	}
 }
 
-/** An entry without an author is the bot's if it has the backfill's reason, or no reason but a request that it matches. */
-function isOwnEntry(
-	{ action_type, guild_id, reason, target_id, user_id }: GatewayGuildAuditLogEntryCreateDispatchData,
-	botUserId: Snowflake,
-): boolean {
-	if (user_id && user_id !== botUserId) return false;
+/** The latest one that includes this user. */
+function findBulkBan(guildId: Snowflake, userId: Snowflake): BulkBan | undefined {
+	return bulkBans.findLast((bulkBan) => bulkBan.guildId === guildId && bulkBan.userIds.has(userId));
+}
 
-	const mayBeBulkBan = action_type === AuditLogEvent.MemberBanAdd && (!reason || reason === BACKFILL_BAN_REASON);
-	const wasRequested =
-		mayBeBulkBan &&
-		bulkBans.values().some(({ guildId, userIds }) => guildId === guild_id && userIds.delete(target_id!));
-	return user_id === botUserId || wasRequested || (mayBeBulkBan && reason === BACKFILL_BAN_REASON);
+/**
+ * Whether the backfill caused a ban whose entry has neither an author nor a reason.
+ * Undefined if that no longer matters: since it arrived, the user has got a newer job, or a backfill that plans to ban them
+ * has forgotten their unban.
+ */
+async function isFromBulkBan(api: API, bulkBan: BulkBan, userId: Snowflake): Promise<boolean | undefined> {
+	const latest = latestJobs.get(userId);
+	// The newer job can also be from an earlier ban that was undecided until now. Both are bans, so one is enough.
+	const isOutdated = () => latestJobs.get(userId) !== latest;
+
+	await bulkBan.responded;
+	const isBanned = bulkBan.banned.has(userId);
+	const isFirst = !bulkBan.seen.has(userId);
+	if (isFirst) bulkBan.seen.set(userId, false);
+	if (isOutdated()) return undefined;
+	// If this one is a moderator's after all, the bot's comes after an unban. A moderator's unban outdates this one.
+	if (isBanned && isFirst) return true;
+
+	const mayBeOwn = isBanned && !bulkBan.seen.get(userId);
+	const isOwn = await isBackfillBanInPlace(api, bulkBan.guildId, userId, mayBeOwn);
+	return isOutdated() ? undefined : isOwn;
+}
+
+/** The ban itself keeps the reason that its audit log entry may lack. Resolves to `fallback` if that does not help. */
+async function isBackfillBanInPlace(
+	api: API,
+	guildId: Snowflake,
+	userId: Snowflake,
+	fallback: boolean,
+): Promise<boolean> {
+	try {
+		const { reason } = await api.guilds.getMemberBan(guildId, userId);
+		return reason === BACKFILL_BAN_REASON;
+	} catch (err) {
+		if (!(err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.UnknownBan)) {
+			error(`Failed to look up the ban of ${userId} in ${guildName(guildId)}`, err);
+		}
+
+		return fallback;
+	}
 }
 
 function enqueue(api: API, job: SyncJob) {
@@ -162,7 +228,7 @@ async function apply(api: API, job: SyncJob, guildId: Snowflake): Promise<boolea
 		const applied = await performOwnAction(guildId, [userId], () =>
 			action === "ban"
 				? // In the origin guild, the moderator has decided about the messages.
-					banUser(api, guildId, userId, guildId === job.originGuildId ? 0 : DELETE_MESSAGE_SECONDS, reason)
+					banUser(api, guildId, userId, guildId === job.originGuildId ? 0 : job.deleteMessageSeconds, reason)
 				: unbanUser(api, guildId, userId, reason),
 		);
 		if (!applied || guildId !== job.originGuildId) missing.delete(guildId);
