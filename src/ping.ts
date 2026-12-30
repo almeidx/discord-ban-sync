@@ -1,4 +1,4 @@
-import { MessageFlags, type Snowflake } from "@discordjs/core";
+import type { Snowflake } from "@discordjs/core";
 import ms from "pretty-ms";
 import type { Command } from "./commands.ts";
 
@@ -9,9 +9,8 @@ export const pingCommand: Command = {
 		description: "Checks the bots ping to the Discord servers",
 		name: "ping",
 	},
+	deferred: true,
 	async execute(api, interaction) {
-		await api.interactions.defer(interaction.id, interaction.token, { flags: MessageFlags.Ephemeral });
-
 		const reply = await api.interactions.getOriginalReply(interaction.application_id, interaction.token);
 		const latency = ms(snowflakeTimestamp(reply.id) - snowflakeTimestamp(interaction.id));
 
