@@ -2,12 +2,25 @@ import { type Client, GatewayDispatchEvents, type Snowflake } from "@discordjs/c
 import { GUILD_IDS } from "./config.ts";
 import { info, warn } from "./logger.ts";
 
-const names = new Map<Snowflake, string>();
-const unavailable = new Set<Snowflake>();
+interface AvailableGuild {
+	status: "available";
+	name: string;
+}
 
-/** The guild's name once the gateway has delivered it, otherwise its id. */
+interface UnavailableGuild {
+	status: "unavailable";
+	/** The last known name, if the gateway has delivered one. */
+	name: string | undefined;
+}
+
+type GuildState = AvailableGuild | UnavailableGuild;
+
+/** Configured guilds only. No entry means the bot is not in the guild, or the gateway has not delivered it yet. */
+const guilds = new Map<Snowflake, GuildState>();
+
+/** The guild's last known name, or its id when none is known. */
 export function guildName(guildId: Snowflake): string {
-	return names.get(guildId) ?? guildId;
+	return guilds.get(guildId)?.name ?? guildId;
 }
 
 export function registerGuildTracking(client: Client) {
@@ -22,36 +35,42 @@ export function registerGuildTracking(client: Client) {
 	client.on(GatewayDispatchEvents.GuildCreate, ({ data }) => {
 		if (!GUILD_IDS.has(data.id)) return;
 
+		const previous = guilds.get(data.id);
+
 		if (data.unavailable) {
-			unavailable.add(data.id);
+			guilds.set(data.id, { status: "unavailable", name: previous?.name });
 			warn(`${data.id}: guild is unavailable - bans will not sync there until it recovers`);
 			return;
 		}
 
-		names.set(data.id, data.name);
+		guilds.set(data.id, { status: "available", name: data.name });
 
-		if (unavailable.delete(data.id)) {
+		if (previous?.status === "unavailable") {
 			info(`${data.name}: guild is available again`);
 		}
 	});
 
 	client.on(GatewayDispatchEvents.GuildDelete, ({ data }) => {
-		if (GUILD_IDS.has(data.id)) {
-			const name = guildName(data.id);
-			if (data.unavailable) {
-				unavailable.add(data.id);
-				warn(`${name}: guild became unavailable - bans will not sync there until it recovers`);
-			} else {
-				warn(`${name}: bot was removed from the guild - bans will not sync there`);
-			}
+		if (!GUILD_IDS.has(data.id)) return;
+
+		const previous = guilds.get(data.id);
+		const name = previous?.name ?? data.id;
+
+		if (data.unavailable) {
+			guilds.set(data.id, { status: "unavailable", name: previous?.name });
+			warn(`${name}: guild became unavailable - bans will not sync there until it recovers`);
+			return;
 		}
 
-		names.delete(data.id);
+		guilds.delete(data.id);
+		warn(`${name}: bot was removed from the guild - bans will not sync there`);
 	});
 
 	client.on(GatewayDispatchEvents.GuildUpdate, ({ data }) => {
-		if (names.has(data.id)) {
-			names.set(data.id, data.name);
+		const guild = guilds.get(data.id);
+
+		if (guild?.name !== undefined) {
+			guilds.set(data.id, { ...guild, name: data.name });
 		}
 	});
 }
