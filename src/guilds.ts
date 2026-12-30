@@ -74,6 +74,10 @@ function warnMissingPermissions(guild: GatewayGuildCreateDispatchData, botUserId
 		warn(`${guild.name}: bot is missing BAN_MEMBERS permission - ban sync will not work`);
 	}
 
+	if ((permissions & PermissionFlagsBits.ViewAuditLog) === 0n) {
+		warn(`${guild.name}: bot is missing VIEW_AUDIT_LOG permission - bans and unbans made there will not be synced`);
+	}
+
 	if ((permissions & PermissionFlagsBits.ManageGuild) === 0n) {
 		warn(`${guild.name}: bot is missing MANAGE_GUILD permission - bulk ban backfill will not work`);
 	}

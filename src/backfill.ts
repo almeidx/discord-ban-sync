@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
 	type API,
 	type APIBan,
+	AuditLogEvent,
 	type Client,
 	GatewayDispatchEvents,
 	MessageFlags,
@@ -14,6 +15,7 @@ import ms from "pretty-ms";
 import type { Command } from "./commands.ts";
 import { GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
+import { BACKFILL_BAN_REASON, forgetUnbans, trackBulkBan, usersWithIncompleteUnban } from "./liveSync.ts";
 import { error, info, warn } from "./logger.ts";
 import { performOwnAction } from "./ownActions.ts";
 
@@ -64,7 +66,7 @@ interface FetchingState {
 }
 
 interface UnionStats {
-	/** Users the backfill left out because they were unbanned during the run. */
+	/** Users the backfill left out: their unban had not reached every guild when the run started, or came during it. */
 	excludedUsers: Set<Snowflake>;
 	unionSize: number;
 }
@@ -102,12 +104,15 @@ let lastRun: BackfillRun | null = null;
 /**
  * Records unbans made during a backfill, so it does not re-ban those users. They stay recorded until the run ends,
  * even if banned again: live sync mirrors every event that arrives in the meantime.
+ * The bot's own count too: they carry out a moderator's, and one may lift a ban that the backfill has already read.
  */
 export function registerBackfill(client: Client) {
-	client.on(GatewayDispatchEvents.GuildBanRemove, ({ data }) => {
+	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, ({ data: entry }) => {
+		if (entry.action_type !== AuditLogEvent.MemberBanRemove || !entry.target_id) return;
+
 		const state = lastRun?.state;
-		if ((state?.status === "fetching" || state?.status === "applying") && GUILD_IDS.has(data.guild_id)) {
-			state.unbannedUsers.add(data.user.id);
+		if ((state?.status === "fetching" || state?.status === "applying") && GUILD_IDS.has(entry.guild_id)) {
+			state.unbannedUsers.add(entry.target_id);
 		}
 	});
 }
@@ -249,7 +254,7 @@ function incompleteMarker({ fetchComplete }: FetchedGuild): string {
 function formatUnion({ excludedUsers, unionSize }: UnionStats): string[] {
 	const lines: string[] = [];
 	if (unionSize > 0) lines.push(`\n**Union:** ${unionSize.toLocaleString()} unique users`);
-	if (excludedUsers.size > 0) lines.push(`**Excluded:** ${excludedUsers.size} users unbanned during backfill`);
+	if (excludedUsers.size > 0) lines.push(`**Excluded:** ${excludedUsers.size} users unbanned by a moderator`);
 	return lines;
 }
 
@@ -262,7 +267,12 @@ function formatTotals(guilds: ReadonlyMap<Snowflake, GuildState>): string[] {
 
 /** Runs a backfill to its end. Replaces `lastRun` synchronously, so a second command sees the run as active. */
 async function executeRun(api: API): Promise<void> {
-	const fetching: FetchingState = { status: "fetching", guilds: new Map(), unbannedUsers: new Set() };
+	const fetching: FetchingState = {
+		status: "fetching",
+		guilds: new Map(),
+		// Read in the same synchronous step that sets `lastRun`: from then on, `registerBackfill` records unbans.
+		unbannedUsers: usersWithIncompleteUnban(),
+	};
 	for (const guildId of GUILD_IDS) {
 		fetching.guilds.set(guildId, { status: "waiting" });
 	}
@@ -403,7 +413,7 @@ function planGuilds(
 	}
 
 	if (excludedUsers.size > 0) {
-		info(`[Backfill] Excluded ${excludedUsers.size} users unbanned during backfill`);
+		info(`[Backfill] Excluded ${excludedUsers.size} users unbanned by a moderator`);
 	}
 
 	const plans = new Map<Snowflake, GuildPlan>();
@@ -452,6 +462,8 @@ async function applyGuildBans(
 	for (let i = 0; i < totalChunks; i++) {
 		const planned = userIds.slice(i * BULK_BAN_CHUNK_SIZE, (i + 1) * BULK_BAN_CHUNK_SIZE);
 		// Nothing may be awaited between this check and calling `performOwnAction`, or an unban could slip in between.
+		// An unban can also have become incomplete again: an older ban by the bot undid it and is about to be lifted.
+		for (const userId of usersWithIncompleteUnban()) unbannedUsers.add(userId);
 		const unbanned = planned.filter((userId) => unbannedUsers.has(userId));
 		const chunk = unbanned.length > 0 ? planned.filter((userId) => !unbannedUsers.has(userId)) : planned;
 
@@ -470,17 +482,21 @@ async function applyGuildBans(
 		// The guild stays queued until its first chunk is sent, so an applying guild always has bans to apply.
 		guilds.set(guildId, progress);
 
+		forgetUnbans(chunk);
+
 		try {
-			const banned = await performOwnAction(guildId, chunk, "ban", async () => {
-				// Historical bans must not purge messages, unlike live sync.
-				const result = await api.guilds.bulkBanUsers(
-					guildId,
-					{ delete_message_seconds: 0, user_ids: chunk },
-					{ reason: "Historical ban sync" },
-				);
-				// An empty 204 response means every user in the chunk was banned.
-				return result instanceof ArrayBuffer ? chunk : result.banned_users;
-			});
+			const banned = await performOwnAction(guildId, chunk, () =>
+				trackBulkBan(guildId, chunk, async () => {
+					// Historical bans must not purge messages, unlike live sync.
+					const result = await api.guilds.bulkBanUsers(
+						guildId,
+						{ delete_message_seconds: 0, user_ids: chunk },
+						{ reason: BACKFILL_BAN_REASON },
+					);
+					// An empty 204 response means every user in the chunk was banned.
+					return result instanceof ArrayBuffer ? chunk : result.banned_users;
+				}),
+			);
 
 			progress.applied += banned.length;
 			progress.failed += chunk.length - banned.length;
