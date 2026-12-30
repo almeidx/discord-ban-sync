@@ -3,8 +3,9 @@ import { REST } from "@discordjs/rest";
 import { WebSocketManager } from "@discordjs/ws";
 import { backfillBansCommand, backfillStatusCommand, registerBackfill } from "./backfill.ts";
 import { registerCommands } from "./commands.ts";
-import { DISCORD_TOKEN } from "./config.ts";
+import { DISCORD_TOKEN, HEALTH_FILE } from "./config.ts";
 import { registerGuildTracking } from "./guilds.ts";
+import { registerHealthFile } from "./health.ts";
 import { registerLiveSync } from "./liveSync.ts";
 import { error, info } from "./logger.ts";
 import { registerPermissionChecks } from "./permissions.ts";
@@ -26,6 +27,8 @@ const gateway = new WebSocketManager({
 		GatewayIntentBits.GuildModeration, // GUILD_AUDIT_LOG_ENTRY_CREATE
 	token: DISCORD_TOKEN,
 });
+
+if (HEALTH_FILE) registerHealthFile(gateway, HEALTH_FILE);
 
 const client = new Client({ gateway, rest });
 const botUser = await client.api.users.getCurrent();

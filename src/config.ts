@@ -8,6 +8,9 @@ assert(env.GUILD_IDS, "GUILD_IDS must be set");
 
 export const DISCORD_TOKEN = env.DISCORD_TOKEN;
 
+/** Set in the Docker image, for its health check. */
+export const HEALTH_FILE = env.HEALTH_FILE;
+
 export const GUILD_IDS: ReadonlySet<string> = new Set(env.GUILD_IDS.split(/[,\s]+/).filter(Boolean));
 
 // DELETE_MESSAGE_DAYS is deprecated but still honoured for existing deployments.
