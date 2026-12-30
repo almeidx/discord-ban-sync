@@ -39,8 +39,14 @@ type GuildFetchState =
 	| { status: "fetching"; fetchedBans: number }
 	| (FetchedGuild & { status: "fetched"; fetchedBans: number });
 
-/** What the ban diff decided for a guild. `userIds` is never empty. */
-type GuildPlan = (FetchedGuild & { status: "queued"; userIds: Snowflake[] }) | (FetchedGuild & { status: "synced" });
+interface QueuedGuild extends FetchedGuild {
+	status: "queued";
+	/** Never empty. */
+	userIds: Snowflake[];
+}
+
+/** What the ban diff decided for a guild. */
+type GuildPlan = QueuedGuild | (FetchedGuild & { status: "synced" });
 
 /** `blocked`: the non-member ban cap was hit. `stopped`: an unexpected error was thrown. */
 type GuildOutcome =
@@ -58,13 +64,15 @@ interface FetchingState {
 }
 
 interface UnionStats {
-	excludedUnbans: number;
+	/** Users the backfill left out because they were unbanned during the run. */
+	excludedUsers: Set<Snowflake>;
 	unionSize: number;
 }
 
 interface ApplyingState extends UnionStats {
 	status: "applying";
 	guilds: Map<Snowflake, GuildApplyState>;
+	unbannedUsers: Set<Snowflake>;
 }
 
 interface DoneState extends UnionStats {
@@ -91,11 +99,14 @@ interface FetchedBans extends FetchedGuild {
 
 let lastRun: BackfillRun | null = null;
 
-/** Records unbans made while bans are being fetched, so the backfill does not re-ban those users. */
+/**
+ * Records unbans made during a backfill, so it does not re-ban those users. They stay recorded until the run ends,
+ * even if banned again: live sync mirrors every event that arrives in the meantime.
+ */
 export function registerBackfill(client: Client) {
 	client.on(GatewayDispatchEvents.GuildBanRemove, ({ data }) => {
 		const state = lastRun?.state;
-		if (state?.status === "fetching" && GUILD_IDS.has(data.guild_id)) {
+		if ((state?.status === "fetching" || state?.status === "applying") && GUILD_IDS.has(data.guild_id)) {
 			state.unbannedUsers.add(data.user.id);
 		}
 	});
@@ -235,10 +246,10 @@ function incompleteMarker({ fetchComplete }: FetchedGuild): string {
 	return fetchComplete ? "" : " ⚠️ incomplete";
 }
 
-function formatUnion({ excludedUnbans, unionSize }: UnionStats): string[] {
+function formatUnion({ excludedUsers, unionSize }: UnionStats): string[] {
 	const lines: string[] = [];
 	if (unionSize > 0) lines.push(`\n**Union:** ${unionSize.toLocaleString()} unique users`);
-	if (excludedUnbans > 0) lines.push(`**Excluded:** ${excludedUnbans} users unbanned during backfill`);
+	if (excludedUsers.size > 0) lines.push(`**Excluded:** ${excludedUsers.size} users unbanned during backfill`);
 	return lines;
 }
 
@@ -264,10 +275,15 @@ async function executeRun(api: API): Promise<void> {
 		const fetched = await fetchAllBans(api, fetching.guilds);
 		const { plans, ...unionStats } = planGuilds(fetched, fetching.unbannedUsers);
 
-		const guilds = new Map<Snowflake, GuildApplyState>(plans);
-		run.state = { status: "applying", ...unionStats, guilds };
+		const applying: ApplyingState = {
+			status: "applying",
+			...unionStats,
+			guilds: new Map<Snowflake, GuildApplyState>(plans),
+			unbannedUsers: fetching.unbannedUsers,
+		};
+		run.state = applying;
 
-		const outcomes = await applyMissing(api, plans, guilds);
+		const outcomes = await applyMissing(api, plans, applying);
 		const completedAt = Date.now();
 		run.state = { status: "done", ...unionStats, completedAt, guilds: outcomes };
 		info(`[Backfill] Complete in ${ms(completedAt - startedAt)}: ${formatLogTotals(outcomes)}`);
@@ -381,13 +397,13 @@ function planGuilds(
 
 	info(`[Backfill] Union: ${union.size.toLocaleString()} unique users across ${fetched.size} guilds`);
 
-	let excludedUnbans = 0;
+	const excludedUsers = new Set<Snowflake>();
 	for (const userId of unbannedUsers) {
-		if (union.delete(userId)) excludedUnbans++;
+		if (union.delete(userId)) excludedUsers.add(userId);
 	}
 
-	if (excludedUnbans > 0) {
-		info(`[Backfill] Excluded ${excludedUnbans} users unbanned during backfill`);
+	if (excludedUsers.size > 0) {
+		info(`[Backfill] Excluded ${excludedUsers.size} users unbanned during backfill`);
 	}
 
 	const plans = new Map<Snowflake, GuildPlan>();
@@ -404,47 +420,55 @@ function planGuilds(
 		}
 	}
 
-	return { excludedUnbans, plans, unionSize: union.size };
+	return { excludedUsers, plans, unionSize: union.size };
 }
 
 async function applyMissing(
 	api: API,
 	plans: Map<Snowflake, GuildPlan>,
-	guilds: Map<Snowflake, GuildApplyState>,
+	applying: ApplyingState,
 ): Promise<Map<Snowflake, GuildOutcome>> {
 	const outcomes = new Map<Snowflake, GuildOutcome>();
 
 	for (const [guildId, plan] of plans) {
-		if (plan.status === "synced") {
-			outcomes.set(guildId, plan);
-			continue;
-		}
-
-		const { fetchComplete, userIds } = plan;
-		const progress = { status: "applying" as const, applied: 0, failed: 0, fetchComplete, toApply: userIds.length };
-		guilds.set(guildId, progress);
-
-		const status = await applyGuildBans(api, guildId, progress, userIds);
-		const outcome: GuildOutcome = { ...progress, status };
-		guilds.set(guildId, outcome);
+		const outcome = plan.status === "queued" ? await applyGuildBans(api, guildId, plan, applying) : plan;
+		applying.guilds.set(guildId, outcome);
 		outcomes.set(guildId, outcome);
 	}
 
 	return outcomes;
 }
 
-/** Counts into `progress` chunk by chunk, and resolves to how the guild ended. */
 async function applyGuildBans(
 	api: API,
 	guildId: Snowflake,
-	progress: ApplyProgress,
-	userIds: Snowflake[],
-): Promise<"applied" | "blocked" | "stopped"> {
+	{ fetchComplete, userIds }: QueuedGuild,
+	{ excludedUsers, guilds, unbannedUsers }: ApplyingState,
+): Promise<GuildOutcome> {
 	const name = guildName(guildId);
 	const totalChunks = Math.ceil(userIds.length / BULK_BAN_CHUNK_SIZE);
+	const progress = { status: "applying" as const, applied: 0, failed: 0, fetchComplete, toApply: userIds.length };
 
 	for (let i = 0; i < totalChunks; i++) {
-		const chunk = userIds.slice(i * BULK_BAN_CHUNK_SIZE, (i + 1) * BULK_BAN_CHUNK_SIZE);
+		const planned = userIds.slice(i * BULK_BAN_CHUNK_SIZE, (i + 1) * BULK_BAN_CHUNK_SIZE);
+		// Nothing may be awaited between this check and calling `performOwnAction`, or an unban could slip in between.
+		const unbanned = planned.filter((userId) => unbannedUsers.has(userId));
+		const chunk = unbanned.length > 0 ? planned.filter((userId) => !unbannedUsers.has(userId)) : planned;
+
+		if (unbanned.length > 0) {
+			for (const userId of unbanned) {
+				excludedUsers.add(userId);
+			}
+
+			progress.toApply -= unbanned.length;
+			info(
+				`[Backfill] ${name}: chunk ${i + 1}/${totalChunks} — skipped ${unbanned.length} users unbanned during backfill`,
+			);
+			if (chunk.length === 0) continue;
+		}
+
+		// The guild stays queued until its first chunk is sent, so an applying guild always has bans to apply.
+		guilds.set(guildId, progress);
 
 		try {
 			const banned = await performOwnAction(guildId, chunk, "ban", async () => {
@@ -472,11 +496,11 @@ async function applyGuildBans(
 				err.code === RESTJSONErrorCodes.MaximumNumberOfNonGuildMemberBansHasBeenExceeded
 			) {
 				warn(`[Backfill] ${name}: non-member ban cap hit at chunk ${i + 1}/${totalChunks}, skipping remaining`);
-				return "blocked";
+				return { ...progress, status: "blocked" };
 			}
 
 			error(`[Backfill] ${guildName(guildId)}: unexpected error during apply, skipping guild`, err);
-			return "stopped";
+			return { ...progress, status: "stopped" };
 		}
 
 		info(
@@ -484,6 +508,11 @@ async function applyGuildBans(
 		);
 	}
 
-	info(`[Backfill] ${name}: ${progress.applied.toLocaleString()}/${userIds.length.toLocaleString()} applied`);
-	return "applied";
+	if (progress.toApply === 0) {
+		info(`[Backfill] ${name}: nothing left to apply`);
+		return { status: "synced", fetchComplete };
+	}
+
+	info(`[Backfill] ${name}: ${progress.applied.toLocaleString()}/${progress.toApply.toLocaleString()} applied`);
+	return { ...progress, status: "applied" };
 }
