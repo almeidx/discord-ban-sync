@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
 	type API,
 	type APIBan,
+	ApplicationCommandOptionType,
 	AuditLogEvent,
 	type Client,
 	GatewayDispatchEvents,
@@ -17,6 +18,7 @@ import { GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
 import { BACKFILL_BAN_REASON, forgetUnbans, trackBulkBan, usersWithIncompleteUnban } from "./liveSync.ts";
 import { error, info, warn } from "./logger.ts";
+import { lookUpMembers, MEMBER_LOOKUP_SIZE } from "./members.ts";
 import { performOwnAction } from "./ownActions.ts";
 
 const BAN_PAGE_SIZE = 1_000;
@@ -33,7 +35,12 @@ interface FetchedGuild {
 	fetchComplete: boolean;
 }
 
-interface ApplyProgress extends FetchedGuild {
+interface PlannedGuild extends FetchedGuild {
+	/** Users whose ban is missing there, but who are left out because they are not members. */
+	nonMembers: number;
+}
+
+interface ApplyProgress extends PlannedGuild {
 	applied: number;
 	failed: number;
 	toApply: number;
@@ -46,21 +53,29 @@ type GuildFetchState =
 	| { status: "fetching"; fetchedBans: number }
 	| (FetchedGuild & { status: "fetched"; fetchedBans: number });
 
-interface QueuedGuild extends FetchedGuild {
+interface QueuedGuild extends PlannedGuild {
 	status: "queued";
 	/** Never empty. */
 	userIds: Snowflake[];
 }
 
 /** What the ban diff decided for a guild. */
-type GuildPlan = QueuedGuild | (FetchedGuild & { status: "synced" });
+type GuildPlan = QueuedGuild | (PlannedGuild & { status: "synced" });
 
-/** `blocked`: the non-member ban cap was hit. `stopped`: an unexpected error, or several chunks in a row without an answer. */
+/**
+ * `blocked`: the non-member ban cap was hit. `stopped`: an unexpected error, or several chunks in a row without an answer.
+ * `unchecked`: Discord did not say who is a member, so nobody was banned.
+ */
 type GuildOutcome =
 	| (ApplyProgress & { status: "applied" | "blocked" | "stopped" })
-	| (FetchedGuild & { status: "synced" });
+	| (FetchedGuild & { status: "unchecked" })
+	| (PlannedGuild & { status: "synced" });
 
-type GuildApplyState = (ApplyProgress & { status: "applying" }) | GuildOutcome | GuildPlan;
+type GuildApplyState =
+	| (ApplyProgress & { status: "applying" })
+	| (FetchedGuild & { status: "checking"; checked: number; members: number; toCheck: number })
+	| GuildOutcome
+	| GuildPlan;
 
 type GuildState = GuildApplyState | GuildFetchState;
 
@@ -96,6 +111,7 @@ interface FailedState {
 }
 
 interface BackfillRun {
+	onlyMembers: boolean;
 	startedAt: number;
 	state: ApplyingState | DoneState | FailedState | FetchingState;
 }
@@ -122,11 +138,22 @@ export function registerBackfill(client: Client) {
 	});
 }
 
-export const backfillBansCommand: Command = {
+export const createBackfillBansCommand = (client: Client, botUserId: Snowflake): Command => ({
 	data: {
 		default_member_permissions: PermissionFlagsBits.Administrator.toString(),
 		description: "Starts a one-time historical ban sync across all configured guilds",
 		name: "backfill-bans",
+		options: [
+			{
+				choices: [
+					{ name: "Only members of each server (default)", value: "members" },
+					{ name: "Everyone, up to Discord's cap for bans of non-members", value: "everyone" },
+				],
+				description: "Whom to ban in the servers where their ban is missing",
+				name: "users",
+				type: ApplicationCommandOptionType.String,
+			},
+		],
 	},
 	async execute(api, interaction) {
 		const status = lastRun?.state.status;
@@ -138,14 +165,16 @@ export const backfillBansCommand: Command = {
 			return;
 		}
 
-		void executeRun(api);
+		const users = interaction.data.options?.find(({ name }) => name === "users");
+		const onlyMembers = !(users?.type === ApplicationCommandOptionType.String && users.value === "everyone");
+		void executeRun(client, botUserId, onlyMembers);
 
 		await api.interactions.reply(interaction.id, interaction.token, {
-			content: "Backfill started. Use `/backfill-status` to check progress.",
+			content: `Backfill started for ${onlyMembers ? "members only" : "everyone"}. Use \`/backfill-status\` to check progress.`,
 			flags: MessageFlags.Ephemeral,
 		});
 	},
-};
+});
 
 export const backfillStatusCommand: Command = {
 	data: {
@@ -174,6 +203,8 @@ function summarize(guilds: ReadonlyMap<Snowflake, GuildState>) {
 			case "fetched":
 			case "synced":
 			case "queued":
+			case "checking":
+			case "unchecked":
 				progress = null;
 				break;
 			case "blocked":
@@ -197,7 +228,7 @@ function summarize(guilds: ReadonlyMap<Snowflake, GuildState>) {
 	return { applied, blocked, failed, unanswered };
 }
 
-function formatStatus({ startedAt, state }: BackfillRun): string {
+function formatStatus({ onlyMembers, startedAt, state }: BackfillRun): string {
 	const lines: string[] = [];
 	for (const [guildId, guild] of state.guilds) {
 		lines.push(`${guildName(guildId)}: ${formatGuild(guild, state.status === "failed")}`);
@@ -222,7 +253,8 @@ function formatStatus({ startedAt, state }: BackfillRun): string {
 			break;
 	}
 
-	return [`**Phase:** ${state.status} (${ms(endedAt - startedAt)})`, ...lines].join("\n");
+	const users = onlyMembers ? "members only" : "everyone";
+	return [`**Phase:** ${state.status} (${ms(endedAt - startedAt)}), ${users}`, ...lines].join("\n");
 }
 
 function formatGuild(guild: GuildState, runFailed: boolean): string {
@@ -236,22 +268,31 @@ function formatGuild(guild: GuildState, runFailed: boolean): string {
 		case "fetched":
 			return `${guild.fetchedBans.toLocaleString()} bans fetched${incompleteMarker(guild)}`;
 		case "synced":
-			return `already synced${incompleteMarker(guild)}`;
+			return `${guild.nonMembers > 0 ? "no members to ban" : "already synced"}${formatNotes(guild)}`;
 		case "queued":
-			return formatApplied(0, guild.userIds.length, guild);
+			return `waiting, ${guild.userIds.length.toLocaleString()} bans missing${formatNotes(guild)}`;
+		case "checking":
+			return `looking for members… ${guild.checked.toLocaleString()}/${guild.toCheck.toLocaleString()} users checked, ${guild.members.toLocaleString()} found${incompleteMarker(guild)}`;
+		case "unchecked":
+			return `**could not look up members**, nobody banned${incompleteMarker(guild)}`;
 		case "applying":
 		case "applied":
 			return formatApplied(guild.applied, guild.toApply, guild);
 		case "blocked":
-			return `**blocked** at ${guild.applied.toLocaleString()}/${guild.toApply.toLocaleString()}${incompleteMarker(guild)}`;
+			return `**blocked** at ${guild.applied.toLocaleString()}/${guild.toApply.toLocaleString()}${formatNotes(guild)}`;
 		case "stopped":
-			return `**stopped by an unexpected error** at ${guild.applied.toLocaleString()}/${guild.toApply.toLocaleString()}${incompleteMarker(guild)}`;
+			return `**stopped by an unexpected error** at ${guild.applied.toLocaleString()}/${guild.toApply.toLocaleString()}${formatNotes(guild)}`;
 	}
 }
 
-function formatApplied(applied: number, toApply: number, guild: FetchedGuild): string {
+function formatApplied(applied: number, toApply: number, guild: PlannedGuild): string {
 	const pct = Math.round((applied / toApply) * 100);
-	return `${applied.toLocaleString()}/${toApply.toLocaleString()} applied (${pct}%)${incompleteMarker(guild)}`;
+	return `${applied.toLocaleString()}/${toApply.toLocaleString()} applied (${pct}%)${formatNotes(guild)}`;
+}
+
+function formatNotes(guild: PlannedGuild): string {
+	const nonMembers = guild.nonMembers > 0 ? `, ${guild.nonMembers.toLocaleString()} are not members` : "";
+	return `${nonMembers}${incompleteMarker(guild)}`;
 }
 
 function incompleteMarker({ fetchComplete }: FetchedGuild): string {
@@ -276,7 +317,8 @@ function formatTotals(guilds: ReadonlyMap<Snowflake, GuildState>): string[] {
 }
 
 /** Runs a backfill to its end. Replaces `lastRun` synchronously, so a second command sees the run as active. */
-async function executeRun(api: API): Promise<void> {
+async function executeRun(client: Client, botUserId: Snowflake, onlyMembers: boolean): Promise<void> {
+	const { api } = client;
 	const fetching: FetchingState = {
 		status: "fetching",
 		guilds: new Map(),
@@ -288,7 +330,7 @@ async function executeRun(api: API): Promise<void> {
 	}
 
 	const startedAt = Date.now();
-	const run: BackfillRun = { startedAt, state: fetching };
+	const run: BackfillRun = { onlyMembers, startedAt, state: fetching };
 	lastRun = run;
 
 	try {
@@ -303,7 +345,7 @@ async function executeRun(api: API): Promise<void> {
 		};
 		run.state = applying;
 
-		const outcomes = await applyMissing(api, plans, applying);
+		const outcomes = await applyMissing(client, plans, applying, onlyMembers ? botUserId : undefined);
 		const completedAt = Date.now();
 		run.state = { status: "done", ...unionStats, completedAt, guilds: outcomes };
 		info(`[Backfill] Complete in ${ms(completedAt - startedAt)}: ${formatLogTotals(outcomes)}`);
@@ -432,10 +474,10 @@ function planGuilds(
 		const missing = [...union].filter((userId) => !existing.has(userId));
 
 		if (missing.length > 0) {
-			plans.set(guildId, { status: "queued", fetchComplete, userIds: missing });
-			info(`[Backfill] ${guildName(guildId)}: ${missing.length.toLocaleString()} bans to apply`);
+			plans.set(guildId, { status: "queued", fetchComplete, nonMembers: 0, userIds: missing });
+			info(`[Backfill] ${guildName(guildId)}: ${missing.length.toLocaleString()} bans missing`);
 		} else {
-			plans.set(guildId, { status: "synced", fetchComplete });
+			plans.set(guildId, { status: "synced", fetchComplete, nonMembers: 0 });
 			info(`[Backfill] ${guildName(guildId)}: already synced`);
 		}
 	}
@@ -443,15 +485,24 @@ function planGuilds(
 	return { excludedUsers, plans, unionSize: union.size };
 }
 
+/** With `botUserId`, bans only members. */
 async function applyMissing(
-	api: API,
+	client: Client,
 	plans: Map<Snowflake, GuildPlan>,
 	applying: ApplyingState,
+	botUserId: Snowflake | undefined,
 ): Promise<Map<Snowflake, GuildOutcome>> {
 	const outcomes = new Map<Snowflake, GuildOutcome>();
 
 	for (const [guildId, plan] of plans) {
-		const outcome = plan.status === "queued" ? await applyGuildBans(api, guildId, plan, applying) : plan;
+		let checked: GuildOutcome | QueuedGuild = plan;
+		if (plan.status === "queued" && botUserId) {
+			checked = await leaveOutNonMembers(client, botUserId, guildId, plan, applying.guilds);
+			applying.guilds.set(guildId, checked);
+		}
+
+		const outcome =
+			checked.status === "queued" ? await applyGuildBans(client.api, guildId, checked, applying) : checked;
 		applying.guilds.set(guildId, outcome);
 		outcomes.set(guildId, outcome);
 	}
@@ -459,10 +510,47 @@ async function applyMissing(
 	return outcomes;
 }
 
+async function leaveOutNonMembers(
+	client: Client,
+	botUserId: Snowflake,
+	guildId: Snowflake,
+	{ fetchComplete, userIds }: QueuedGuild,
+	guilds: ApplyingState["guilds"],
+): Promise<GuildOutcome | QueuedGuild> {
+	const name = guildName(guildId);
+	const start = Date.now();
+	const members: Snowflake[] = [];
+
+	for (let checked = 0; checked < userIds.length; checked += MEMBER_LOOKUP_SIZE) {
+		guilds.set(guildId, {
+			status: "checking",
+			checked,
+			fetchComplete,
+			members: members.length,
+			toCheck: userIds.length,
+		});
+
+		try {
+			const batch = userIds.slice(checked, checked + MEMBER_LOOKUP_SIZE);
+			members.push(...(await lookUpMembers(client, botUserId, guildId, batch)));
+		} catch (err) {
+			error(`[Backfill] ${name}: could not look up members, skipping guild`, err);
+			return { status: "unchecked", fetchComplete };
+		}
+	}
+
+	const nonMembers = userIds.length - members.length;
+	info(
+		`[Backfill] ${name}: ${members.length.toLocaleString()} of ${userIds.length.toLocaleString()} users are members (${ms(Date.now() - start)})`,
+	);
+	if (members.length === 0) return { status: "synced", fetchComplete, nonMembers };
+	return { status: "queued", fetchComplete, nonMembers, userIds: members };
+}
+
 async function applyGuildBans(
 	api: API,
 	guildId: Snowflake,
-	{ fetchComplete, userIds }: QueuedGuild,
+	{ fetchComplete, nonMembers, userIds }: QueuedGuild,
 	{ excludedUsers, guilds, unbannedUsers }: ApplyingState,
 ): Promise<GuildOutcome> {
 	const name = guildName(guildId);
@@ -472,6 +560,7 @@ async function applyGuildBans(
 		applied: 0,
 		failed: 0,
 		fetchComplete,
+		nonMembers,
 		toApply: userIds.length,
 		unanswered: 0,
 	};
@@ -561,7 +650,7 @@ async function applyGuildBans(
 
 	if (progress.toApply === 0) {
 		info(`[Backfill] ${name}: nothing left to apply`);
-		return { status: "synced", fetchComplete };
+		return { status: "synced", fetchComplete, nonMembers };
 	}
 
 	info(`[Backfill] ${name}: ${progress.applied.toLocaleString()}/${progress.toApply.toLocaleString()} applied`);
