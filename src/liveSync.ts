@@ -11,6 +11,7 @@ import { DELETE_MESSAGE_SECONDS, GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
 import { error, info, warn } from "./logger.ts";
 import { performOwnAction } from "./ownActions.ts";
+import { isBanCapError, retryLater } from "./retries.ts";
 
 const MAX_AUDIT_LOG_REASON_LENGTH = 512;
 export const BACKFILL_BAN_REASON = "Historical ban sync";
@@ -218,24 +219,73 @@ async function propagate(api: API, job: SyncJob) {
 	info(`Processed ${actionsTaken} actions for ${job.userId}`);
 }
 
+/** Resolves to whether the user was banned or unbanned. After an error, a request that is still wanted is retried later. */
+async function apply(api: API, job: SyncJob, guildId: Snowflake): Promise<boolean> {
+	const { action, userId } = job;
+	try {
+		return await performOwnAction(guildId, [userId], () => send(api, job, guildId));
+	} catch (error_) {
+		const isCapped = isBanCapError(error_);
+		if (isCapped) {
+			warn(`The maximum number of non-member bans has been reached in ${guildName(guildId)}`);
+		} else {
+			error(`Failed to ${action} ${userId} in ${guildName(guildId)}`, error_);
+		}
+
+		if (isWanted(job, guildId)) {
+			retryLater(guildId, userId, {
+				isCapped,
+				isWanted: () => isWanted(job, guildId),
+				send: () =>
+					performOwnAction(guildId, [userId], async () => {
+						// Nothing may be awaited between this check and the request, or a newer job could slip in between.
+						if (!isWanted(job, guildId)) return false;
+						await send(api, job, guildId);
+						return true;
+					}),
+			});
+		}
+
+		return false;
+	}
+}
+
+/** Whether the guild still has to end up with the job's action. */
+function isWanted(job: SyncJob, guildId: Snowflake): boolean {
+	return latestJobs.get(job.userId) === job && job.missing.has(guildId);
+}
+
 /**
- * Resolves to whether the user was banned or unbanned. On an error, the guild stays in {@link SyncJob.missing}.
+ * Resolves to `false` if there was nothing to unban or the user does not exist. On an error, the guild stays in
+ * {@link SyncJob.missing}.
  * The origin guild also stays there until the entry arrives, by which a backfill notices that the user was unbanned.
  */
-async function apply(api: API, job: SyncJob, guildId: Snowflake): Promise<boolean> {
-	const { action, missing, reason, userId } = job;
+async function send(api: API, job: SyncJob, guildId: Snowflake): Promise<boolean> {
+	const applied = await request(api, job, guildId);
+	if (!applied || guildId !== job.originGuildId) job.missing.delete(guildId);
+	return applied;
+}
+
+async function request(api: API, job: SyncJob, guildId: Snowflake): Promise<boolean> {
+	const { action, originGuildId, reason, userId } = job;
 	try {
-		const applied = await performOwnAction(guildId, [userId], () =>
-			action === "ban"
-				? // In the origin guild, the moderator has decided about the messages.
-					banUser(api, guildId, userId, guildId === job.originGuildId ? 0 : job.deleteMessageSeconds, reason)
-				: unbanUser(api, guildId, userId, reason),
-		);
-		if (!applied || guildId !== job.originGuildId) missing.delete(guildId);
-		return applied;
+		if (action === "ban") {
+			const deleteMessageSeconds = guildId === originGuildId ? 0 : job.deleteMessageSeconds;
+			await api.guilds.banUser(guildId, userId, { delete_message_seconds: deleteMessageSeconds }, { reason });
+		} else {
+			await api.guilds.unbanUser(guildId, userId, { reason });
+		}
+
+		return true;
 	} catch (error_) {
-		error(`Failed to ${action} ${userId} in ${guildName(guildId)}`, error_);
-		return false;
+		if (!(error_ instanceof DiscordAPIError)) throw error_;
+		if (error_.code === RESTJSONErrorCodes.UnknownBan) return false;
+		if (error_.code === RESTJSONErrorCodes.UnknownUser) {
+			warn(`${guildName(guildId)}: gave up the ${action} of ${userId}, the user does not exist`);
+			return false;
+		}
+
+		throw error_;
 	}
 }
 
@@ -259,43 +309,6 @@ export function usersWithIncompleteUnban(): Set<Snowflake> {
 export function forgetUnbans(userIds: readonly Snowflake[]) {
 	for (const userId of userIds) {
 		if (latestJobs.get(userId)?.action === "unban") latestJobs.delete(userId);
-	}
-}
-
-async function banUser(
-	api: API,
-	guildId: Snowflake,
-	userId: Snowflake,
-	deleteMessageSeconds: number,
-	reason: string,
-): Promise<boolean> {
-	try {
-		await api.guilds.banUser(guildId, userId, { delete_message_seconds: deleteMessageSeconds }, { reason });
-		return true;
-	} catch (error_) {
-		if (
-			error_ instanceof DiscordAPIError &&
-			error_.code === RESTJSONErrorCodes.MaximumNumberOfNonGuildMemberBansHasBeenExceeded
-		) {
-			// TODO: Disable ban queue in this guild until the day is over/after one day has passed
-			warn(`The maximum number of non-member bans has been reached in ${guildName(guildId)}`);
-			return false;
-		}
-
-		throw error_;
-	}
-}
-
-async function unbanUser(api: API, guildId: Snowflake, userId: Snowflake, reason: string): Promise<boolean> {
-	try {
-		await api.guilds.unbanUser(guildId, userId, { reason });
-		return true;
-	} catch (error_) {
-		if (error_ instanceof DiscordAPIError && error_.code === RESTJSONErrorCodes.UnknownBan) {
-			return false;
-		}
-
-		throw error_;
 	}
 }
 
