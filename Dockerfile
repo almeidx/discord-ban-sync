@@ -1,4 +1,4 @@
-FROM node:26.13.1-slim AS dependencies
+FROM node:26.15.1-slim AS dependencies
 
 ENV PNPM_HOME="/pnpm"
 
@@ -13,7 +13,7 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml ./
 
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --prod --frozen-lockfile
 
-FROM node:26.13.1-slim
+FROM node:26.15.1-slim
 
 WORKDIR /app
 
