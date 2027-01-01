@@ -425,9 +425,9 @@ async function fetchBanPage(api: API, guildId: Snowflake, after: Snowflake | und
 		try {
 			return await api.guilds.getMemberBans(guildId, { ...(after && { after }), limit: BAN_PAGE_SIZE });
 		} catch (err) {
-			if (
-				!(err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.MaximumNumberOfBanFetchesHasBeenReached)
-			) {
+			if (!(
+				err instanceof DiscordAPIError && err.code === RESTJSONErrorCodes.MaximumNumberOfBanFetchesHasBeenReached
+			)) {
 				throw err;
 			}
 
