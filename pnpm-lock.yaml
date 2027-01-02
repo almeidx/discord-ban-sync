@@ -185,6 +185,12 @@ importers:
 
   .:
     dependencies:
+      '@almeidx/discore':
+        specifier: 0.0.2-alpha.4
+        version: 0.0.2-alpha.4(@discordjs/collection@3.0.0-dev.1798761736-492409d88)(@discordjs/core@3.0.0-dev.1798761736-492409d88)(@discordjs/rest@3.0.0-dev.1798761736-492409d88)(@discordjs/ws@3.0.0-dev.1798761736-492409d88)(discord-api-types@0.38.65)
+      '@discordjs/collection':
+        specifier: 3.0.0-dev.1798761736-492409d88
+        version: 3.0.0-dev.1798761736-492409d88
       '@discordjs/core':
         specifier: 3.0.0-dev.1798761736-492409d88
         version: 3.0.0-dev.1798761736-492409d88
@@ -194,6 +200,9 @@ importers:
       '@discordjs/ws':
         specifier: 3.0.0-dev.1798761736-492409d88
         version: 3.0.0-dev.1798761736-492409d88
+      discord-api-types:
+        specifier: ^0.38.65
+        version: 0.38.65
       pretty-ms:
         specifier: ^10.0.0
         version: 10.0.0
@@ -221,6 +230,16 @@ importers:
         version: 7.1.2
 
 packages:
+
+  '@almeidx/discore@0.0.2-alpha.4':
+    resolution: {integrity: sha512-UsL1J+1Dkl4D+x6nM7FuSPSpZm+xpCLbKpTowHHJn1821vYqEexlA1ZWJXZqFchIdumCPX14yi10VlCgOudD2g==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      '@discordjs/collection': '>=3.0.0-dev.1797508895-727eb107e'
+      '@discordjs/core': '>=3.0.0-dev.1798070534-0dd570ad2'
+      '@discordjs/rest': '>=3.0.0-dev.1798070534-0dd570ad2'
+      '@discordjs/ws': '>=3.0.0-dev.1797508895-727eb107e'
+      discord-api-types: '>=0.38.64'
 
   '@discordjs/collection@3.0.0-dev.1798761736-492409d88':
     resolution: {integrity: sha512-zxo/5WQQ8SSqQmsmVJASHKoIzjW6clBu+W23lgm/vjDJ9SQSpNZU9eoH2Wrss4IySeLqNHIE3k8/HAz0M7yaxQ==}
@@ -745,6 +764,14 @@ packages:
         optional: true
 
 snapshots:
+
+  '@almeidx/discore@0.0.2-alpha.4(@discordjs/collection@3.0.0-dev.1798761736-492409d88)(@discordjs/core@3.0.0-dev.1798761736-492409d88)(@discordjs/rest@3.0.0-dev.1798761736-492409d88)(@discordjs/ws@3.0.0-dev.1798761736-492409d88)(discord-api-types@0.38.65)':
+    dependencies:
+      '@discordjs/collection': 3.0.0-dev.1798761736-492409d88
+      '@discordjs/core': 3.0.0-dev.1798761736-492409d88
+      '@discordjs/rest': 3.0.0-dev.1798761736-492409d88
+      '@discordjs/ws': 3.0.0-dev.1798761736-492409d88
+      discord-api-types: 0.38.65
 
   '@discordjs/collection@3.0.0-dev.1798761736-492409d88': {}
 

@@ -1,8 +1,6 @@
 import {
 	type API,
 	AuditLogEvent,
-	type Client,
-	GatewayDispatchEvents,
 	type GatewayGuildAuditLogEntryCreateDispatchData,
 	RESTJSONErrorCodes,
 	type Snowflake,
@@ -62,12 +60,12 @@ export function warnIncompleteJobs() {
 	}
 }
 
-/** Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order. */
-export function registerLiveSync(client: Client, botUserId: Snowflake) {
-	// The ban events do not say who acted, so the bot's own bans and unbans could not be told from a moderator's.
-	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, ({ api, data }) => {
-		track(handleEntry(api, data, botUserId));
-	});
+/**
+ * Mirrors every moderator ban/unban in a configured guild to all other configured guilds, one user at a time, in event order.
+ * Needs the audit log: the ban events do not say who acted, so the bot's own could not be told from a moderator's.
+ */
+export function syncEntry(api: API, entry: GatewayGuildAuditLogEntryCreateDispatchData, botUserId: Snowflake) {
+	track(handleEntry(api, entry, botUserId));
 }
 
 async function handleEntry(api: API, entry: GatewayGuildAuditLogEntryCreateDispatchData, botUserId: Snowflake) {
