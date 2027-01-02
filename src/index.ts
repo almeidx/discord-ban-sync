@@ -1,14 +1,13 @@
-import { Client, GatewayDispatchEvents, GatewayIntentBits } from "@discordjs/core";
+import { createBot } from "@almeidx/discore";
+import { Client, GatewayIntentBits } from "@discordjs/core";
 import { REST } from "@discordjs/rest";
 import { WebSocketManager } from "@discordjs/ws";
-import { backfillStatusCommand, createBackfillBansCommand, registerBackfill } from "./backfill.ts";
-import { registerCommands } from "./commands.ts";
+import { backfillStatusCommand, createBackfillBansCommand } from "./backfill.ts";
+import { hooks } from "./commands.ts";
 import { DISCORD_TOKEN, HEALTH_FILE } from "./config.ts";
-import { registerGuildTracking } from "./guilds.ts";
+import { createEvents } from "./events.ts";
 import { registerHealthFile } from "./health.ts";
-import { registerLiveSync } from "./liveSync.ts";
-import { error, info } from "./logger.ts";
-import { registerPermissionChecks } from "./permissions.ts";
+import { error } from "./logger.ts";
 import { pingCommand } from "./ping.ts";
 import { registerShutdown } from "./shutdown.ts";
 
@@ -40,18 +39,17 @@ const gateway = new WebSocketManager({
 
 if (HEALTH_FILE) registerHealthFile(gateway, HEALTH_FILE);
 
+// Only the backfill needs it, to look up members through the gateway, which discore cannot do.
 const client = new Client({ gateway, rest });
 const botUser = await client.api.users.getCurrent();
 
-client.on(GatewayDispatchEvents.Ready, ({ data }) => {
-	info(`Logged in as ${data.user.username}`);
+createBot({
+	commands: [pingCommand, createBackfillBansCommand(client, botUser.id), backfillStatusCommand],
+	events: createEvents(botUser.id),
+	gateway,
+	hooks,
+	rest,
 });
-
-registerGuildTracking(client);
-registerPermissionChecks(client, botUser.id);
-registerLiveSync(client, botUser.id);
-registerBackfill(client);
-registerCommands(client, [pingCommand, createBackfillBansCommand(client, botUser.id), backfillStatusCommand]);
 
 await gateway.connect({
 	gatewayInformation: await client.api.gateway.getBot(),

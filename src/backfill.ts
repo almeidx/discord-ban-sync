@@ -1,11 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { defineCommand } from "@almeidx/discore";
 import {
 	type API,
 	type APIBan,
 	ApplicationCommandOptionType,
 	AuditLogEvent,
 	type Client,
-	GatewayDispatchEvents,
+	type GatewayGuildAuditLogEntryCreateDispatchData,
 	MessageFlags,
 	PermissionFlagsBits,
 	RESTJSONErrorCodes,
@@ -13,7 +14,6 @@ import {
 } from "@discordjs/core";
 import { DiscordAPIError } from "@discordjs/rest";
 import ms from "pretty-ms";
-import type { Command } from "./commands.ts";
 import { GUILD_IDS } from "./config.ts";
 import { guildName } from "./guilds.ts";
 import { BACKFILL_BAN_REASON, forgetUnbans, trackBulkBan, usersWithIncompleteUnban } from "./liveSync.ts";
@@ -123,72 +123,70 @@ interface FetchedBans extends FetchedGuild {
 let lastRun: BackfillRun | null = null;
 
 /**
- * Records unbans made during a backfill, so it does not re-ban those users. They stay recorded until the run ends,
+ * Records an unban made during a backfill, so it does not re-ban the user. They stay recorded until the run ends,
  * even if banned again: live sync mirrors every event that arrives in the meantime.
  * The bot's own count too: they carry out a moderator's, and one may lift a ban that the backfill has already read.
  */
-export function registerBackfill(client: Client) {
-	client.on(GatewayDispatchEvents.GuildAuditLogEntryCreate, ({ data: entry }) => {
-		if (entry.action_type !== AuditLogEvent.MemberBanRemove || !entry.target_id) return;
+export function recordUnban(entry: GatewayGuildAuditLogEntryCreateDispatchData) {
+	if (entry.action_type !== AuditLogEvent.MemberBanRemove || !entry.target_id) return;
 
-		const state = lastRun?.state;
-		if ((state?.status === "fetching" || state?.status === "applying") && GUILD_IDS.has(entry.guild_id)) {
-			state.unbannedUsers.add(entry.target_id);
-		}
-	});
+	const state = lastRun?.state;
+	if ((state?.status === "fetching" || state?.status === "applying") && GUILD_IDS.has(entry.guild_id)) {
+		state.unbannedUsers.add(entry.target_id);
+	}
 }
 
-export const createBackfillBansCommand = (client: Client, botUserId: Snowflake): Command => ({
-	data: {
-		default_member_permissions: PermissionFlagsBits.Administrator.toString(),
-		description: "Starts a one-time historical ban sync across all configured guilds",
-		name: "backfill-bans",
-		options: [
-			{
-				choices: [
-					{ name: "Only members of each server (default)", value: "members" },
-					{ name: "Everyone, up to Discord's cap for bans of non-members", value: "everyone" },
-				],
-				description: "Whom to ban in the servers where their ban is missing",
-				name: "users",
-				type: ApplicationCommandOptionType.String,
-			},
-		],
-	},
-	async execute(api, interaction) {
-		const status = lastRun?.state.status;
-		if (status === "fetching" || status === "applying") {
-			await api.interactions.reply(interaction.id, interaction.token, {
-				content: "A backfill is already running. Use `/backfill-status` to check progress.",
+export const createBackfillBansCommand = (client: Client, botUserId: Snowflake) =>
+	defineCommand({
+		data: {
+			default_member_permissions: PermissionFlagsBits.Administrator.toString(),
+			description: "Starts a one-time historical ban sync across all configured guilds",
+			name: "backfill-bans",
+			options: [
+				{
+					choices: [
+						{ name: "Only members of each server (default)", value: "members" },
+						{ name: "Everyone, up to Discord's cap for bans of non-members", value: "everyone" },
+					],
+					description: "Whom to ban in the servers where their ban is missing",
+					name: "users",
+					type: ApplicationCommandOptionType.String,
+				},
+			],
+		},
+		async handler(ctx) {
+			const status = lastRun?.state.status;
+			if (status === "fetching" || status === "applying") {
+				await ctx.reply({
+					content: "A backfill is already running. Use `/backfill-status` to check progress.",
+					flags: MessageFlags.Ephemeral,
+				});
+				return;
+			}
+
+			const onlyMembers = ctx.options.users !== "everyone";
+			void executeRun(client, botUserId, onlyMembers);
+
+			await ctx.reply({
+				content: `Backfill started for ${onlyMembers ? "members only" : "everyone"}. Use \`/backfill-status\` to check progress.`,
 				flags: MessageFlags.Ephemeral,
 			});
-			return;
-		}
+		},
+	});
 
-		const users = interaction.data.options?.find(({ name }) => name === "users");
-		const onlyMembers = !(users?.type === ApplicationCommandOptionType.String && users.value === "everyone");
-		void executeRun(client, botUserId, onlyMembers);
-
-		await api.interactions.reply(interaction.id, interaction.token, {
-			content: `Backfill started for ${onlyMembers ? "members only" : "everyone"}. Use \`/backfill-status\` to check progress.`,
-			flags: MessageFlags.Ephemeral,
-		});
-	},
-});
-
-export const backfillStatusCommand: Command = {
+export const backfillStatusCommand = defineCommand({
 	data: {
 		default_member_permissions: PermissionFlagsBits.Administrator.toString(),
 		description: "Shows the current backfill progress or last run results",
 		name: "backfill-status",
 	},
-	async execute(api, interaction) {
-		await api.interactions.reply(interaction.id, interaction.token, {
+	async handler(ctx) {
+		await ctx.reply({
 			content: lastRun ? formatStatus(lastRun) : "No backfill has been run this session.",
 			flags: MessageFlags.Ephemeral,
 		});
 	},
-};
+});
 
 function summarize(guilds: ReadonlyMap<Snowflake, GuildState>) {
 	let applied = 0;
@@ -322,7 +320,7 @@ async function executeRun(client: Client, botUserId: Snowflake, onlyMembers: boo
 	const fetching: FetchingState = {
 		status: "fetching",
 		guilds: new Map(),
-		// Read in the same synchronous step that sets `lastRun`: from then on, `registerBackfill` records unbans.
+		// Read in the same synchronous step that sets `lastRun`: from then on, `recordUnban` records unbans.
 		unbannedUsers: usersWithIncompleteUnban(),
 	};
 	for (const guildId of GUILD_IDS) {

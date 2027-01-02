@@ -10,9 +10,12 @@
 		"start": "node --env-file=.env src/index.ts"
 	},
 	"dependencies": {
+		"@almeidx/discore": "0.0.2-alpha.4",
+		"@discordjs/collection": "3.0.0-dev.1798761736-492409d88",
 		"@discordjs/core": "3.0.0-dev.1798761736-492409d88",
 		"@discordjs/rest": "3.0.0-dev.1798761736-492409d88",
 		"@discordjs/ws": "3.0.0-dev.1798761736-492409d88",
+		"discord-api-types": "^0.38.65",
 		"pretty-ms": "^10.0.0"
 	},
 	"devDependencies": {

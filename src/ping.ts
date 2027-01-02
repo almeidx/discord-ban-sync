@@ -1,24 +1,22 @@
-import type { Snowflake } from "@discordjs/core";
+import { defineCommand } from "@almeidx/discore";
+import { MessageFlags, type Snowflake } from "@discordjs/core";
 import ms from "pretty-ms";
-import type { Command } from "./commands.ts";
 
 const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 
-export const pingCommand: Command = {
+export const pingCommand = defineCommand({
 	data: {
 		description: "Checks the bots ping to the Discord servers",
 		name: "ping",
 	},
-	deferred: true,
-	async execute(api, interaction) {
-		const reply = await api.interactions.getOriginalReply(interaction.application_id, interaction.token);
-		const latency = ms(snowflakeTimestamp(reply.id) - snowflakeTimestamp(interaction.id));
+	async handler(ctx) {
+		await ctx.defer({ flags: MessageFlags.Ephemeral });
+		const reply = await ctx.fetchReply();
+		const latency = ms(snowflakeTimestamp(reply.id) - snowflakeTimestamp(ctx.interaction.id));
 
-		await api.interactions.editReply(interaction.application_id, interaction.token, {
-			content: `Latency: **${latency}**`,
-		});
+		await ctx.editReply({ content: `Latency: **${latency}**` });
 	},
-};
+});
 
 function snowflakeTimestamp(snowflake: Snowflake): number {
 	return Number((BigInt(snowflake) >> 22n) + DISCORD_EPOCH_MS);

@@ -1,7 +1,5 @@
 import {
 	type APIRole,
-	type Client,
-	GatewayDispatchEvents,
 	type GatewayGuildCreateDispatchData,
 	PermissionFlagsBits,
 	type Snowflake,
@@ -32,41 +30,41 @@ interface PermissionSources {
 const guilds = new Map<Snowflake, PermissionSources>();
 
 /** Warns about permissions that the bot lacks in a configured guild, when the guild loads and whenever it loses one. */
-export function registerPermissionChecks(client: Client, botUserId: Snowflake) {
-	client.on(GatewayDispatchEvents.GuildCreate, ({ data }) => {
-		if (!GUILD_IDS.has(data.id) || data.unavailable) return;
+export function createPermissionChecks(botUserId: Snowflake) {
+	return {
+		load(guild: GatewayGuildCreateDispatchData) {
+			if (!GUILD_IDS.has(guild.id) || guild.unavailable) return;
 
-		const sources = readSources(data, botUserId);
-		if (!sources) return;
+			const sources = readSources(guild, botUserId);
+			if (!sources) return;
 
-		guilds.set(data.id, sources);
-		check(data.id, sources);
-	});
+			guilds.set(guild.id, sources);
+			check(guild.id, sources);
+		},
 
-	client.on(GatewayDispatchEvents.GuildUpdate, ({ data }) => {
-		update(data.id, (sources) => {
-			sources.ownerId = data.owner_id;
-		});
-	});
+		setOwner(guildId: Snowflake, ownerId: Snowflake) {
+			update(guildId, (sources) => {
+				sources.ownerId = ownerId;
+			});
+		},
 
-	// Without the GUILD_MEMBERS intent, this is only sent for the bot itself.
-	client.on(GatewayDispatchEvents.GuildMemberUpdate, ({ data }) => {
-		if (data.user.id !== botUserId) return;
+		/** Without the GUILD_MEMBERS intent, Discord only sends updates of the bot itself. */
+		setMemberRoles(guildId: Snowflake, userId: Snowflake, roleIds: readonly Snowflake[]) {
+			if (userId !== botUserId) return;
 
-		update(data.guild_id, (sources) => {
-			sources.botRoleIds = data.roles;
-		});
-	});
+			update(guildId, (sources) => {
+				sources.botRoleIds = roleIds;
+			});
+		},
 
-	const setRole = (guildId: Snowflake, role: APIRole) => {
-		update(guildId, ({ rolePermissions }) => rolePermissions.set(role.id, BigInt(role.permissions)));
+		setRole(guildId: Snowflake, role: APIRole) {
+			update(guildId, ({ rolePermissions }) => rolePermissions.set(role.id, BigInt(role.permissions)));
+		},
+
+		deleteRole(guildId: Snowflake, roleId: Snowflake) {
+			update(guildId, ({ rolePermissions }) => rolePermissions.delete(roleId));
+		},
 	};
-
-	client.on(GatewayDispatchEvents.GuildRoleCreate, ({ data }) => setRole(data.guild_id, data.role));
-	client.on(GatewayDispatchEvents.GuildRoleUpdate, ({ data }) => setRole(data.guild_id, data.role));
-	client.on(GatewayDispatchEvents.GuildRoleDelete, ({ data }) => {
-		update(data.guild_id, ({ rolePermissions }) => rolePermissions.delete(data.role_id));
-	});
 
 	function update(guildId: Snowflake, change: (sources: PermissionSources) => void) {
 		const sources = guilds.get(guildId);
